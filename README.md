@@ -5,11 +5,10 @@ simulator; hệ thống không gửi lệnh đặt mua/bán thật tới SSI.
 
 ## Môi trường
 
-- Windows PowerShell 5.1 hoặc PowerShell 7.
 - Git.
 - CPython 3.12.10 là phiên bản chuẩn. Script cũng chấp nhận bản vá mới hơn trong
   nhánh 3.12 nếu máy thiếu bản chuẩn. Dự án dùng một môi trường duy nhất tại
-  `.venv`, với interpreter `.venv\Scripts\python.exe`.
+  `.venv`; Python trong môi trường được tự chọn theo Windows, macOS hoặc Linux.
 - SQLite đi cùng Python. Redis là cache tùy chọn; chạy local không cần Docker.
 
 `pyproject.toml` là nguồn khai báo dependency và dải phiên bản. Các phiên bản
@@ -34,39 +33,42 @@ simulator; hệ thống không gửi lệnh đặt mua/bán thật tới SSI.
 | Redis client | 6.4.0 |
 
 Hai gói `ssi-sdk==3.3.2` và `websockets==15.0.1` được chốt phiên bản
-trong `pyproject.toml`. Khi cài đặt trên Windows, `setup.ps1` dùng
+trong `pyproject.toml`. `setup.py` dùng
 `requirements-ssi.lock` để xác minh SHA-256 của hai wheel này. Các dependency
 còn lại dùng dải phiên bản trong `pyproject.toml`.
 
 ## Cài đặt bản clone mới
 
-```powershell
+Windows:
+
+```console
 git clone <repository-url>
-Set-Location trading-simulator
-.\setup.ps1 -InitializeDatabase
+cd trading-simulator
+py -3.12 setup.py --initialize-database
 ```
 
-`setup.ps1` kiểm tra Python trong `.venv` có khởi chạy được hay không.
+macOS/Linux dùng `python3.12 setup.py --initialize-database` sau khi clone.
+
+`setup.py` kiểm tra Python trong `.venv` có khởi chạy được hay không.
 Nếu môi trường thiếu, bị hỏng hoặc dùng phiên bản không tương thích, script tìm
 Python phù hợp, lưu thư mục cũ vào `.local/` và tạo lại `.venv`.
 Script cài các dependencies trong `pyproject.toml`, gồm nhóm frontend và dev,
 từ wheel đã phát hành. Mã nguồn dự án được nạp trực tiếp từ `src/`.
 Script tạo `.env` từ `.env.example` khi chưa có file cấu hình.
-Tùy chọn `-InitializeDatabase` chỉ dùng để khởi tạo SQLite cho bản clone chưa có
+Tùy chọn `--initialize-database` chỉ dùng để khởi tạo SQLite cho bản clone chưa có
 database.
 
 ### Xử lý lỗi môi trường
 
-- **Không tìm thấy Python tương thích.** Cài [Python 3.12.10 cho Windows](https://www.python.org/downloads/release/python-31210/).
-  Bật Python Launcher hoặc thêm Python vào PATH trong trình cài. Mở lại
-  PowerShell và chạy `.\setup.ps1` từ thư mục dự án.
-- **`No Python at ...` hoặc thiếu package.** Chạy `.\setup.ps1`. Dùng
-  `.\setup.ps1 -RecreateVenv` nếu muốn tạo lại môi trường kể cả khi interpreter
-  cũ vẫn chạy. Có thể chọn Python đã cài bằng `-PythonPath` cùng đường dẫn đến
-  `python.exe`. Trên VS Code, chọn `.venv\Scripts\python.exe` bằng
-  **Python: Select Interpreter**.
+- **Không tìm thấy Python tương thích.** Cài CPython 3.12.10 từ trang phát hành
+  chính thức; bật Python Launcher/PATH trên Windows hoặc thêm `python3.12` vào
+  PATH trên macOS/Linux, rồi chạy lại lệnh setup ở trên.
+- **`No Python at ...` hoặc thiếu package.** Dùng `py -3.12 setup.py` trên
+  Windows hoặc `python3.12 setup.py` trên macOS/Linux. Để tạo lại môi trường,
+  thêm `--recreate-venv`; có thể chọn interpreter bằng `--python <đường-dẫn>`.
+  Trong VS Code chọn `.venv` bằng **Python: Select Interpreter**.
 - **Pip báo sai hash hoặc thiếu wheel.** Kiểm tra kết nối PyPI và chạy lại
-  `.\setup.ps1` để dùng các phiên bản đã chốt.
+  setup để dùng các phiên bản đã chốt.
 
 ## Cấu hình SSI
 
@@ -97,16 +99,17 @@ GET trong `/api/v3/data/`, không gọi Trading API hoặc FCO API.
 
 ## Chạy ứng dụng
 
-Khởi động FastAPI và Streamlit trong hai terminal riêng bằng:
+Khởi động FastAPI và Streamlit bằng Python:
 
-```powershell
-.\start.ps1
+```console
+python start.py
 ```
 
-Mỗi process mở một cửa sổ terminal mới. Dừng đúng các process đã khởi chạy bằng:
+Dùng `python start.py --read-only-startup` để bật chế độ chỉ xem. Dừng đúng các
+tiến trình do ứng dụng khởi chạy bằng:
 
-```powershell
-.\stop.ps1
+```console
+python stop.py
 ```
 
 - Streamlit: <http://127.0.0.1:8501>
@@ -122,7 +125,7 @@ account. Dữ liệu thị trường và các chỉ tiêu chưa có được hi�
 SQLite local nằm tại `data/trading_simulator.db`. Persistent Market Data Cache
 sử dụng revision `0028_market_display_cache`. Không chạy migration trên database đã có dữ liệu bằng script
 setup. Bản clone mới chỉ tạo database từ Alembic head khi người dùng gọi
-`setup.ps1 -InitializeDatabase`.
+`python setup.py --initialize-database`.
 
 ## Quy tắc sàn và lịch phiên
 
@@ -173,9 +176,9 @@ Ngày T+2 **không** xác nhận settlement hoàn tất; chưa có giờ hoàn t
 seed, nên scheduler vẫn giữ nghĩa vụ chờ xử lý nếu thiếu căn cứ giờ.
 
 15 quy tắc giao dịch trong `equity_6_3.json` giữ phiên bản
-`VN-EQUITY-6.3`, hiệu lực từ 25/11/2026. `setup.ps1` gọi seed tự động khi
+`VN-EQUITY-6.3`, hiệu lực từ 25/11/2026. `setup.py` gọi seed tự động khi
 database revision 0027 tồn tại; bản clone mới dùng
-`.\setup.ps1 -InitializeDatabase`. Seed chỉ kích hoạt khoảng từ **ngày chạy
+`python setup.py --initialize-database`. Seed chỉ kích hoạt khoảng từ **ngày chạy
 setup theo giờ Việt Nam** đến hết phạm vi dữ liệu đã đóng gói; không nhập lịch quá khứ
 trên clone mới. Chạy lại giữ nguyên phiên bản đã có. Database hiện tại đã
 nhập một số lịch 2026 trước điều chỉnh này; các bản ghi và nghĩa vụ đó được
@@ -196,8 +199,12 @@ thứ trong tuần để thay dữ liệu chưa được nhập. Lịch sàn 202
 ngày hệ thống thực sự vận hành; thời gian đóng cửa dự kiến không thay Market
 Status thực tế. Để nạp lại cấu hình đã có trên database revision 0027:
 
-```powershell
-& .\.venv\Scripts\python.exe -B -m trading_simulator.data.ingestion.business_config_seed
+```console
+# Windows
+.venv\Scripts\python.exe -B -m trading_simulator.data.ingestion.business_config_seed
+
+# macOS/Linux
+.venv/bin/python -B -m trading_simulator.data.ingestion.business_config_seed
 ```
 
 ## Market Watch và giới hạn SSI hiện tại
@@ -248,30 +255,13 @@ Database local của phiên vận hành đã xác nhận revision 0028, integrit
 và cache hoạt động. Với bản clone hoặc database còn ở revision cũ, dừng ứng
 dụng và tạo backup bằng SQLite Backup API trước khi nâng cấp:
 
-```powershell
-.\stop.ps1
-$env:PYTHONPATH = Join-Path (Get-Location) "src"
-@'
-import sqlite3
-from pathlib import Path
-from datetime import datetime, UTC
-from sqlalchemy.engine import make_url
-from trading_simulator.config.settings import get_settings
-
-database = make_url(get_settings().database_url).database
-Path(".local").mkdir(exist_ok=True)
-backup = Path(".local") / ("pre_0028_" + datetime.now(UTC).strftime("%Y%m%d_%H%M%S") + ".db.bak")
-source = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)
-target = sqlite3.connect(backup)
-try:
-    source.backup(target)
-finally:
-    target.close()
-    source.close()
-print(backup)
-'@ | & .\.venv\Scripts\python.exe -B -
-.\.venv\Scripts\python.exe -m alembic upgrade head
-.\start.ps1 -ReadOnlyStartup
+```console
+python stop.py
+python -c "import sqlite3; from pathlib import Path; from datetime import datetime, UTC; Path('.local').mkdir(exist_ok=True); backup=Path('.local') / ('pre_migration_' + datetime.now(UTC).strftime('%Y%m%d_%H%M%S') + '.db.bak'); src=sqlite3.connect('data/trading_simulator.db'); dst=sqlite3.connect(backup); src.backup(dst); dst.close(); src.close(); print(backup.name)"
+# Chỉ khi đã kiểm tra backup và thực sự cần nâng cấp:
+# Windows: .venv\Scripts\python.exe -m alembic upgrade head
+# macOS/Linux: .venv/bin/python -m alembic upgrade head
+python start.py --read-only-startup
 ```
 
 Head sau nâng cấp là `0028_market_display_cache`. Nếu thiếu bảng này, ứng dụng
