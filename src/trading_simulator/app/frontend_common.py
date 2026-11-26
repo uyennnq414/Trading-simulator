@@ -358,6 +358,13 @@ _ICONS = {
     "swap": '<svg viewBox="0 0 24 24"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg>',
     "wallet": '<svg viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="13.5" rx="2.5"/><path d="M8 6.5V4.5h8v2M3 12h18"/></svg>',
     "analytics": '<svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
+    "shield": '<svg viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M9 12l2 2 4-4"/></svg>',
+    "list": '<svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg>',
+    "coins": '<svg viewBox="0 0 24 24"><ellipse cx="9" cy="7" rx="6" ry="3"/><path d="M3 7v4c0 1.7 2.7 3 6 3s6-1.3 6-3V7"/><path d="M9 17c0 1.7 2.7 3 6 3s6-1.3 6-3v-4c0-1.7-2.7-3-6-3"/></svg>',
+    "clock": '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
+    "pie": '<svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/></svg>',
+    "filter": '<svg viewBox="0 0 24 24"><path d="M4 5h16l-6 7.5V19l-4-2v-4.5z"/></svg>',
+    "bulb": '<svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z"/></svg>',
     "book": '<svg viewBox="0 0 24 24"><path d="M12 6.5C10 5 7 4.5 3 5v14c4-.5 7 0 9 1.5 2-1.5 5-2 9-1.5V5c-4-.5-7 0-9 1.5zM12 6.5v14"/></svg>',
 }
 
@@ -449,6 +456,28 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def card(key: str):
+    """White rounded card used by every page (styled through the ``st-key-card_*`` class)."""
+    return st.container(key=f"card_{key}")
+
+
+def section_title(title: str, icon_name: str = "chart", *, note: str | None = None) -> None:
+    note_html = f"<span class='mw-link'>{escape(note)}</span>" if note else ""
+    st.markdown(
+        f"<div class='mw-card-title'>{icon(icon_name)}{escape(title)}{note_html}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def status_strip(items: list[tuple[str, str, str]]) -> None:
+    """Row of status pills: (label, value, tone) with tone in ok/warn/off."""
+    html = "".join(
+        f"<span class='ts-status {escape(tone)}'><i></i>{escape(label)}: <b>{escape(value)}</b></span>"
+        for label, value, tone in items
+    )
+    st.markdown(f"<div class='ts-status-row'>{html}</div>", unsafe_allow_html=True)
 
 
 def render_page_intro(title: str, description: str) -> None:
@@ -830,5 +859,38 @@ div[data-baseweb="input"] { border-radius:999px; background:#fff; border-color:#
 .mw-promo p { color:#5B6B73; font-size:.84rem; margin:0; }
 .mw-promo svg { position:absolute; left:1.1rem; bottom:.6rem; width:120px; height:150px; }
 .st-key-mw_quotes [data-testid="stDataFrame"] { border:none; }
+/* ---------- Shared page components ---------- */
+.stVerticalBlock[class*="st-key-card"] { margin-bottom:.35rem; }
+.stVerticalBlock[class*="st-key-card"] [data-testid="stMetric"] { background:#F7FAF9; box-shadow:none; border-color:#EDF3F0; }
+.stVerticalBlock[class*="st-key-card"] h4 { color:#0F2A3A; font-weight:700; font-size:1.05rem !important; padding:.4rem 0 .2rem 0 !important; }
+.stVerticalBlock[class*="st-key-card"] h5 { color:#0F2A3A; font-weight:600; font-size:.95rem !important; }
+.stVerticalBlock[class*="st-key-card"] [data-testid="stExpander"] { box-shadow:none; background:#FBFDFC; }
+[data-testid="stMetricValue"] { font-weight:700; color:#0F2A3A; }
+[data-testid="stTabs"] [role="tablist"] { gap:.45rem; flex-wrap:wrap; padding-bottom:.4rem; }
+[data-testid="stTabs"] [role="tablist"]::after, [data-testid="stTabs"] .react-aria-SelectionIndicator { display:none !important; }
+[data-testid="stTab"] { border-radius:999px; padding:.42rem 1.05rem !important; background:#fff; border:1px solid #E1E9E6;
+  color:#41535E; height:auto !important; box-shadow:0 2px 6px rgba(16,43,63,.04); }
+[data-testid="stTab"] p { font-weight:500; font-size:.88rem; margin:0; }
+[data-testid="stTab"][aria-selected="true"] { background:linear-gradient(135deg,#46BE8E,#2C9F73); border-color:transparent; }
+[data-testid="stTab"][aria-selected="true"] p { color:#fff !important; }
+[data-testid="stAlertContainer"] { border-radius:14px; }
+[data-testid="stAlertContentInfo"] { color:#33515E; }
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { background:#F1F6F4; border:1px solid #E2ECE8; }
+[data-testid="stMetricValue"] { font-size:1.35rem !important; line-height:1.3; }
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] * { white-space:normal !important; overflow:visible !important; text-overflow:clip !important; overflow-wrap:anywhere; }
+[data-testid="stForm"] { border:1px solid #EDF3F0; border-radius:16px; background:#FBFDFC; }
+.stDateInput div[data-baseweb="input"], .stSelectbox div[data-baseweb="select"] > div { border-radius:12px; }
+.ts-subtitle { font-weight:600; font-size:.92rem; color:#0F2A3A; margin-bottom:.2rem; }
+.ts-status-row { display:flex; flex-wrap:wrap; gap:.55rem; margin:-.3rem 0 1rem 0; }
+.ts-status { display:inline-flex; align-items:center; gap:.45rem; padding:.42rem .85rem; border-radius:999px; font-size:.82rem;
+  background:#fff; border:1px solid var(--ts-line); color:#41535E; box-shadow:0 2px 6px rgba(16,43,63,.04); }
+.ts-status b { font-weight:600; color:#0F2A3A; }
+.ts-status i { width:8px; height:8px; border-radius:50%; background:#A5B3BA; }
+.ts-status.ok i { background:var(--ts-green); box-shadow:0 0 0 3px #D6F1E4; }
+.ts-status.warn i { background:#F0A020; box-shadow:0 0 0 3px #FCEBC8; }
+.ts-feature { border:1px solid #EDF3F0; border-radius:14px; padding:.8rem .95rem; background:#FBFDFC; min-height:112px; margin-bottom:.3rem; }
+.ts-feature b { color:#0F2A3A; font-size:.92rem; }
+.ts-feature p { color:var(--ts-muted); font-size:.8rem; margin:.25rem 0 0 0; }
+.ts-feature span { display:inline-block; margin-top:.45rem; font-size:.72rem; padding:.15rem .55rem; border-radius:999px; background:var(--ts-green-soft); color:var(--ts-green-ink); }
 @media(max-width:900px) { .block-container { padding:1rem .8rem; } .page-title { font-size:1.5rem !important; } .ts-clock { display:none; } }
 """

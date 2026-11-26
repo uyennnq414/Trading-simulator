@@ -18,8 +18,10 @@ from trading_simulator.app.frontend_common import (
     format_vi_integer,
     parse_uuid,
     render_api_response_error,
+    card,
     render_page_intro,
     render_unavailable,
+    section_title,
     selected_scope,
     vi_timestamp,
 )
@@ -34,15 +36,16 @@ def render() -> None:
     _, session_id, account_id, _ = selected_scope()
     if not parse_uuid(session_id) or not parse_uuid(account_id):
         render_unavailable("Chọn session/account hợp lệ ở sidebar.")
-        _render_return_metrics({})
-        _render_pnl_and_trades({})
-        _render_attribution({})
-        _render_costs({})
-        _render_charts({})
+        _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, {})
+        _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, {})
+        _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, {})
+        _section("an_costs", "Chi phí giao dịch", "list", _render_costs, {})
+        _section("an_charts", "Biểu đồ", "chart", _render_charts, {})
         return
 
     today = business_today()
-    first, second = st.columns(2)
+    toolbar = card("an_toolbar")
+    first, second, load_col, next_col = toolbar.columns([1, 1, 0.8, 0.8], vertical_alignment="bottom")
     start_date = first.date_input(
         "Từ ngày",
         value=st.session_state.get("analytics_start_date", today - timedelta(days=90)),
@@ -59,11 +62,12 @@ def render() -> None:
         bool(st.session_state.get("analytics_next_cursor"))
         and st.session_state.get("analytics_cursor_signature") == expected_signature
     )
-    load_clicked = st.button("Tải Analytics", type="primary", key="analytics_load")
-    next_clicked = st.button(
+    load_clicked = load_col.button("Tải Analytics", type="primary", key="analytics_load", use_container_width=True)
+    next_clicked = next_col.button(
         "Trang snapshot tiếp",
         disabled=not has_current_cursor,
         key="analytics_next",
+        use_container_width=True,
     )
     if load_clicked or st.session_state.get("analytics_signature") != expected_signature:
         _load_page(client, session_id, account_id, start_date, end_date, cursor=None)
@@ -80,11 +84,11 @@ def render() -> None:
         return
     if not result.ok:
         render_api_response_error(result, title="Analytics")
-        _render_return_metrics({})
-        _render_pnl_and_trades({})
-        _render_attribution({})
-        _render_costs({})
-        _render_charts({})
+        _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, {})
+        _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, {})
+        _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, {})
+        _section("an_costs", "Chi phí giao dịch", "list", _render_costs, {})
+        _section("an_charts", "Biểu đồ", "chart", _render_charts, {})
         return
     if not isinstance(result.data, dict):
         render_unavailable("Analytics API response không đúng schema.")
@@ -100,13 +104,19 @@ def render() -> None:
     if issues:
         st.warning("Một phần dữ liệu chưa đủ điều kiện để tính toán.")
 
-    _render_return_metrics(data)
+    _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, data)
     attribution = data.get("attribution") or {}
-    _render_pnl_and_trades(attribution)
-    _render_attribution(attribution)
-    _render_costs(attribution)
-    _render_charts(data.get("visualizations") or {})
-    _render_snapshot_page(data)
+    _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, attribution)
+    _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, attribution)
+    _section("an_costs", "Chi phí giao dịch", "list", _render_costs, attribution)
+    _section("an_charts", "Biểu đồ", "chart", _render_charts, data.get("visualizations") or {})
+    _section("an_snapshots", "Trang NAV snapshot", "clock", _render_snapshot_page, data)
+
+
+def _section(key: str, title: str, icon_name: str, renderer, *args) -> None:
+    with card(key):
+        section_title(title, icon_name)
+        renderer(*args)
 
 
 def _load_page(
@@ -151,7 +161,6 @@ def _load_page(
 
 
 def _render_return_metrics(data: dict[str, Any]) -> None:
-    st.markdown("#### Return & Risk")
     portfolio_return = data.get("portfolio_return") or {}
     cumulative = data.get("cumulative_return") or {}
     benchmark = data.get("benchmark_return") or {}
@@ -194,7 +203,6 @@ def _render_return_metrics(data: dict[str, Any]) -> None:
 
 
 def _render_pnl_and_trades(attribution: dict[str, Any]) -> None:
-    st.markdown("#### P&L & Closed Trade Statistics")
     pnl_fields = (
         ("Realized P&L", "realized_pnl", "vnd"),
         ("Unrealized P&L", "unrealized_pnl", "vnd"),
@@ -224,7 +232,6 @@ def _render_pnl_and_trades(attribution: dict[str, Any]) -> None:
 
 
 def _render_costs(attribution: dict[str, Any]) -> None:
-    st.markdown("#### Trading Cost Breakdown")
     metric = attribution.get("trading_costs") or {}
     value, status, reason = _metric_parts(metric)
     if status != "AVAILABLE":
@@ -241,7 +248,6 @@ def _render_costs(attribution: dict[str, Any]) -> None:
 
 
 def _render_attribution(attribution: dict[str, Any]) -> None:
-    st.markdown("#### Attribution")
     for label, key in (
         ("Sector Contribution", "sector_contribution"),
         ("Sector Win Rate", "sector_win_rate"),
@@ -301,7 +307,6 @@ def _render_attribution(attribution: dict[str, Any]) -> None:
 
 
 def _render_charts(visualizations: dict[str, Any]) -> None:
-    st.markdown("#### Visualization")
     st.caption("Biểu đồ theo khoảng thời gian đã chọn.")
     chart_definitions = (
         ("Equity Curve", "equity_curve", "line"),
@@ -321,8 +326,8 @@ def _render_charts(visualizations: dict[str, Any]) -> None:
             columns, chart_definitions[start : start + 2], strict=False
         ):
             with column:
-                with st.container(border=True):
-                    st.markdown(f"**{title}**")
+                with card(f"an_chart_{key}"):
+                    st.markdown(f"<div class='ts-subtitle'>{title}</div>", unsafe_allow_html=True)
                     _render_chart(title, visualizations.get(key), chart_type)
 
 
@@ -456,7 +461,6 @@ def _render_heatmap(rows: list[dict[str, Any]]) -> None:
 
 
 def _render_snapshot_page(data: dict[str, Any]) -> None:
-    st.markdown("#### NAV Snapshot page")
     snapshots = data.get("snapshots") or []
     if not isinstance(snapshots, list) or not snapshots:
         render_unavailable("API không trả snapshot cho trang hiện tại.")

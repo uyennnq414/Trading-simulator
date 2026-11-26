@@ -16,8 +16,10 @@ from trading_simulator.app.frontend_common import (
     format_vi_integer,
     parse_uuid,
     render_api_response_error,
+    card,
     render_page_intro,
     render_unavailable,
+    section_title,
     render_empty_table,
     display_status,
     selected_scope,
@@ -37,105 +39,114 @@ def render() -> None:
         render_unavailable("Chọn session/account hợp lệ ở sidebar.")
         return
 
+    with card("pf_current"):
+        section_title("Số dư, NAV và vị thế hiện tại", "wallet")
+        _render_current_portfolio(client, session_id, account_id)
+
     today = business_today()
-    controls = st.columns(2)
-    start_date = controls[0].date_input(
-        "Từ ngày",
-        value=st.session_state.get("portfolio_start_date", today - timedelta(days=30)),
-        key="portfolio_start_date",
-    )
-    end_date = controls[1].date_input(
-        "Đến ngày",
-        value=st.session_state.get("portfolio_end_date", today),
-        key="portfolio_end_date",
-    )
-
-    signature = _signature(session_id, account_id, start_date, end_date)
-    has_current_cursor = (
-        bool(st.session_state.get("portfolio_next_cursor"))
-        and st.session_state.get("portfolio_cursor_signature") == signature
-    )
-    load_clicked = st.button("Tải NAV snapshot", type="primary", key="portfolio_load")
-    next_clicked = st.button(
-        "Trang snapshot tiếp",
-        disabled=not has_current_cursor,
-        key="portfolio_next",
-    )
-    if load_clicked or st.session_state.get("portfolio_signature") != signature:
-        st.session_state["portfolio_cursor"] = None
-        _load_snapshot_page(
-            client,
-            session_id,
-            account_id,
-            start_date,
-            end_date,
-            cursor=None,
+    with card("pf_nav"):
+        section_title("Hiệu quả NAV theo kỳ", "analytics")
+        start_col, end_col, load_col, next_col = st.columns([1, 1, 0.8, 0.8], vertical_alignment="bottom")
+        start_date = start_col.date_input(
+            "Từ ngày",
+            value=st.session_state.get("portfolio_start_date", today - timedelta(days=30)),
+            key="portfolio_start_date",
         )
-    elif next_clicked:
-        cursor = st.session_state.get("portfolio_next_cursor")
-        _load_snapshot_page(
-            client,
-            session_id,
-            account_id,
-            start_date,
-            end_date,
-            cursor=cursor,
+        end_date = end_col.date_input(
+            "Đến ngày",
+            value=st.session_state.get("portfolio_end_date", today),
+            key="portfolio_end_date",
         )
 
-    result = st.session_state.get("portfolio_result")
-    if st.session_state.get("portfolio_signature") != signature:
-        render_unavailable("Scope hoặc khoảng thời gian đã đổi. Nhấn Tải NAV snapshot để truy vấn lại.")
-    elif isinstance(result, ApiResponse) and not result.ok:
-        render_api_response_error(result, title="Portfolio snapshot unavailable")
-    elif isinstance(result, ApiResponse) and isinstance(result.data, dict):
-        _render_nav_summary(result.data)
-        from trading_simulator.app.pages.analytics import _render_chart
-        visuals = result.data.get("visualizations") or {}
-        left_chart, right_chart = st.columns(2)
-        with left_chart, st.container(border=True):
-            st.markdown("**Diễn biến NAV**")
-            _render_chart("Diễn biến NAV", visuals.get("equity_curve"), "line")
-        with right_chart, st.container(border=True):
-            st.markdown("**Phân bổ tài sản**")
-            _render_chart("Phân bổ tài sản", visuals.get("asset_allocation"), "allocation")
-        _render_snapshot_table(result.data.get("snapshots"))
-        st.caption(f"Lần tải gần nhất: {vi_timestamp(st.session_state.get('portfolio_fetched_at'))} · page snapshot hiện tại.")
-        if result.data.get("next_cursor"):
-            st.caption("Có trang NAV tiếp theo. Beginning/Ending NAV và metric của API vẫn thuộc toàn khoảng.")
-    else:
-        render_unavailable("Chưa tải NAV snapshot.")
-
-    st.markdown("#### Số dư, NAV và vị thế hiện tại")
-    _render_current_portfolio(client, session_id, account_id)
-
-    st.markdown("#### Buying Power & Reservation")
-    _render_buying_power_and_reservations(client, session_id, account_id)
-
-    st.markdown("#### Settlement Obligations")
-    _render_settlement_obligations(client, session_id, account_id)
-
-    st.markdown("#### Margin & Risk")
-    if scope_verified:
-        if st.button("Làm mới cảnh báo", key="portfolio_load_margin") or st.session_state.get("portfolio_margin_account") != account_id:
-            st.session_state["portfolio_margin_result"] = client.get(
-                f"/risk/accounts/{account_id}/margin",
-                params={"session_id": session_id},
+        signature = _signature(session_id, account_id, start_date, end_date)
+        has_current_cursor = (
+            bool(st.session_state.get("portfolio_next_cursor"))
+            and st.session_state.get("portfolio_cursor_signature") == signature
+        )
+        load_clicked = load_col.button("Tải NAV snapshot", type="primary", key="portfolio_load", use_container_width=True)
+        next_clicked = next_col.button(
+            "Trang snapshot tiếp",
+            disabled=not has_current_cursor,
+            key="portfolio_next",
+            use_container_width=True,
+        )
+        if load_clicked or st.session_state.get("portfolio_signature") != signature:
+            st.session_state["portfolio_cursor"] = None
+            _load_snapshot_page(
+                client,
+                session_id,
+                account_id,
+                start_date,
+                end_date,
+                cursor=None,
             )
-            st.session_state["portfolio_margin_account"] = account_id
-            st.session_state["portfolio_margin_fetched_at"] = datetime.now(UTC).isoformat()
-        if st.session_state.get("portfolio_margin_account") == account_id:
-            _render_margin_warning(st.session_state.get("portfolio_margin_result"))
+        elif next_clicked:
+            cursor = st.session_state.get("portfolio_next_cursor")
+            _load_snapshot_page(
+                client,
+                session_id,
+                account_id,
+                start_date,
+                end_date,
+                cursor=cursor,
+            )
+
+        result = st.session_state.get("portfolio_result")
+        if st.session_state.get("portfolio_signature") != signature:
+            render_unavailable("Scope hoặc khoảng thời gian đã đổi. Nhấn Tải NAV snapshot để truy vấn lại.")
+        elif isinstance(result, ApiResponse) and not result.ok:
+            render_api_response_error(result, title="Portfolio snapshot unavailable")
+        elif isinstance(result, ApiResponse) and isinstance(result.data, dict):
+            _render_nav_summary(result.data)
+            from trading_simulator.app.pages.analytics import _render_chart
+            visuals = result.data.get("visualizations") or {}
+            left_chart, right_chart = st.columns(2)
+            with left_chart, card("pf_chart_nav"):
+                section_title("Diễn biến NAV", "analytics")
+                _render_chart("Diễn biến NAV", visuals.get("equity_curve"), "line")
+            with right_chart, card("pf_chart_alloc"):
+                section_title("Phân bổ tài sản", "pie")
+                _render_chart("Phân bổ tài sản", visuals.get("asset_allocation"), "allocation")
+            _render_snapshot_table(result.data.get("snapshots"))
+            st.caption(f"Lần tải gần nhất: {vi_timestamp(st.session_state.get('portfolio_fetched_at'))} · page snapshot hiện tại.")
+            if result.data.get("next_cursor"):
+                st.caption("Có trang NAV tiếp theo. Beginning/Ending NAV và metric của API vẫn thuộc toàn khoảng.")
         else:
-            render_unavailable("Nhấn Tải Margin Warning để đọc account hiện tại.")
-    else:
-        render_unavailable(
-            "Margin Warning cần session/account đã nạp và được xác nhận ở sidebar.",
-            blocked=True,
-        )
-    _render_margin_scenarios(client, session_id, account_id, scope_verified)
-    st.markdown("#### Corporate Actions")
-    st.info("Cổ tức, quyền mua và điều chỉnh cổ phiếu tạm thời chưa khả dụng.")
-    render_empty_table(["Mã", "Sự kiện", "Ngày giao dịch không hưởng quyền", "Ngày thực hiện", "Trạng thái"])
+            render_unavailable("Chưa tải NAV snapshot.")
+
+    power_col, settle_col = st.columns(2, gap="medium")
+    with power_col, card("pf_power"):
+        section_title("Sức mua và tài sản giữ chỗ", "coins")
+        _render_buying_power_and_reservations(client, session_id, account_id)
+    with settle_col, card("pf_settlement"):
+        section_title("Nghĩa vụ thanh toán", "clock")
+        _render_settlement_obligations(client, session_id, account_id)
+
+    with card("pf_risk"):
+        section_title("Ký quỹ và rủi ro", "shield")
+        if scope_verified:
+            if st.button("Làm mới cảnh báo", key="portfolio_load_margin") or st.session_state.get("portfolio_margin_account") != account_id:
+                st.session_state["portfolio_margin_result"] = client.get(
+                    f"/risk/accounts/{account_id}/margin",
+                    params={"session_id": session_id},
+                )
+                st.session_state["portfolio_margin_account"] = account_id
+                st.session_state["portfolio_margin_fetched_at"] = datetime.now(UTC).isoformat()
+            if st.session_state.get("portfolio_margin_account") == account_id:
+                _render_margin_warning(st.session_state.get("portfolio_margin_result"))
+            else:
+                render_unavailable("Nhấn Tải Margin Warning để đọc account hiện tại.")
+        else:
+            render_unavailable(
+                "Margin Warning cần session/account đã nạp và được xác nhận ở sidebar.",
+                blocked=True,
+            )
+        _render_margin_scenarios(client, session_id, account_id, scope_verified)
+
+    with card("pf_corporate"):
+        section_title("Sự kiện doanh nghiệp", "calendar")
+        st.info("Cổ tức, quyền mua và điều chỉnh cổ phiếu tạm thời chưa khả dụng.")
+        render_empty_table(["Mã", "Sự kiện", "Ngày giao dịch không hưởng quyền", "Ngày thực hiện", "Trạng thái"])
 
 
 def _render_margin_scenarios(client: BackendClient, session_id: str, account_id: str, scope_verified: bool) -> None:

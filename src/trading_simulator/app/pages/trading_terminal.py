@@ -19,7 +19,10 @@ from trading_simulator.app.frontend_common import (
     parse_decimal_text,
     parse_uuid,
     render_api_response_error,
+    card,
     render_page_intro,
+    section_title,
+    status_strip,
     render_ssi_observations,
     render_unavailable,
     render_empty_table,
@@ -42,14 +45,13 @@ def render() -> None:
     matching_available = capabilities.get("matching_status") == "AVAILABLE"
     conditional_available = capabilities.get("conditional_orders_status") == "AVAILABLE"
     read_only_startup = capabilities.get("runtime_mode") == "READ_ONLY_STARTUP"
-    if not matching_available:
-        st.info("Đặt và khớp lệnh mô phỏng tạm thời chưa khả dụng.")
-    if not conditional_available:
-        st.info("Lệnh điều kiện tạm thời chưa khả dụng.")
-    if read_only_startup:
-        st.caption("Chế độ xem đang bật.")
-
     status, session_id, account_id, scope_verified = selected_scope()
+    status_strip([
+        ("Tài khoản", "Đang hoạt động" if scope_verified else "Chưa xác nhận", "ok" if scope_verified else "warn"),
+        ("Đặt & khớp lệnh", "Sẵn sàng" if matching_available else "Tạm thời chưa khả dụng", "ok" if matching_available else "warn"),
+        ("Lệnh điều kiện", "Sẵn sàng" if conditional_available else "Tạm thời chưa khả dụng", "ok" if conditional_available else "warn"),
+        ("Chế độ", "Chỉ xem" if read_only_startup else "Mô phỏng", "off" if read_only_startup else "ok"),
+    ])
     if not settings.simulation_mode:
         render_unavailable("SIMULATION_MODE không bật trong cấu hình frontend.", blocked=True)
     elif not scope_verified:
@@ -72,8 +74,6 @@ def render() -> None:
             scope_help,
             blocked=True,
         )
-    else:
-        st.caption("Tài khoản mô phỏng đang hoạt động.")
 
     order_entry_enabled = (
         scope_verified and settings.simulation_mode and matching_available and not read_only_startup
@@ -81,40 +81,44 @@ def render() -> None:
     conditional_entry_enabled = (
         scope_verified and settings.simulation_mode and conditional_available and not read_only_startup
     )
-    quote_tab, order_tab, conditional_tab, oco_tab, existing_tab = st.tabs(
-        ["Mã chứng khoán", "Lệnh LIMIT", "Lệnh điều kiện", "OCO", "Lệnh điều kiện đã tạo"]
-    )
-    with quote_tab:
-        _render_quote_lookup(client)
-    with order_tab:
-        _render_order_entry(client, account_id, order_entry_enabled)
-    with conditional_tab:
-        _render_conditional_entry(
-            client,
-            session_id,
-            account_id,
-            conditional_entry_enabled,
+    with card("tt_main"):
+        section_title("Đặt lệnh và theo dõi mã", "swap")
+        quote_tab, order_tab, conditional_tab, oco_tab, existing_tab = st.tabs(
+            ["Mã chứng khoán", "Lệnh LIMIT", "Lệnh điều kiện", "OCO", "Lệnh điều kiện đã tạo"]
         )
-    with oco_tab:
-        _render_oco_entry(
-            client,
-            session_id,
-            account_id,
-            conditional_entry_enabled,
-        )
-    with existing_tab:
-        _render_conditional_orders(
-            client,
-            session_id,
-            account_id,
-            scope_verified and settings.simulation_mode,
-        )
+        with quote_tab:
+            _render_quote_lookup(client)
+        with order_tab:
+            _render_order_entry(client, account_id, order_entry_enabled)
+        with conditional_tab:
+            _render_conditional_entry(
+                client,
+                session_id,
+                account_id,
+                conditional_entry_enabled,
+            )
+        with oco_tab:
+            _render_oco_entry(
+                client,
+                session_id,
+                account_id,
+                conditional_entry_enabled,
+            )
+        with existing_tab:
+            _render_conditional_orders(
+                client,
+                session_id,
+                account_id,
+                scope_verified and settings.simulation_mode,
+            )
 
-    st.markdown("#### Buying Power & Reservation")
-    _render_buying_power(client, session_id, account_id, scope_verified and settings.simulation_mode)
-    st.markdown("#### Order History & Execution History")
-    _render_order_history(client, session_id, account_id, scope_verified and settings.simulation_mode)
-    _render_order_amendment(client, session_id, account_id, order_entry_enabled)
+    with card("tt_power"):
+        section_title("Sức mua và tài sản giữ chỗ", "wallet")
+        _render_buying_power(client, session_id, account_id, scope_verified and settings.simulation_mode)
+    with card("tt_history"):
+        section_title("Sổ lệnh và lịch sử khớp", "list")
+        _render_order_history(client, session_id, account_id, scope_verified and settings.simulation_mode)
+        _render_order_amendment(client, session_id, account_id, order_entry_enabled)
 
 
 def _render_buying_power(

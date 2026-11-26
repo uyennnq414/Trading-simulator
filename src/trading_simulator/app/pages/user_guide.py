@@ -2,13 +2,30 @@
 
 import streamlit as st
 
-from trading_simulator.app.frontend_common import ApiResponse, render_page_intro, selected_scope, render_api_response_error, display_status, format_vi_integer
+from html import escape
+
+from trading_simulator.app.frontend_common import (
+    ApiResponse,
+    card,
+    display_status,
+    format_vi_integer,
+    render_api_response_error,
+    render_page_intro,
+    section_title,
+    selected_scope,
+)
 
 
 def render() -> None:
     render_page_intro("Learning", "Tìm hiểu cách theo dõi thị trường và sử dụng tài khoản mô phỏng.")
-    _render_account_explanations()
-    with st.expander("Khám phá 17 chức năng", expanded=False):
+    guide_col, account_col = st.columns([1.55, 1], gap="medium")
+    with account_col, card("lg_account"):
+        _render_account_explanations()
+    with guide_col, card("lg_guide"):
+        section_title("Hướng dẫn sử dụng", "book")
+        _render_guides()
+    with card("lg_features"):
+        section_title("Khám phá 17 chức năng", "bulb")
         st.caption("Các mục dưới đây dẫn đến phần hiển thị liên quan. Khả năng sử dụng phụ thuộc dữ liệu và chế độ vận hành.")
         groups = (
             ("Market Watch", "Giá, chỉ số và dữ liệu phiên gần nhất.", "Market Watch"),
@@ -29,12 +46,17 @@ def render() -> None:
             ("Trading Restrictions", "Điều kiện giao dịch phụ thuộc trạng thái phiên và mã.", "Trading Terminal"),
             ("Conditional Orders", "Stop Loss, Take Profit, Trailing Stop và OCO tạm thời chưa khả dụng.", "Trading Terminal"),
         )
-        columns = st.columns(2)
-        for number, (title, description, destination) in enumerate(groups):
-            with columns[number % 2], st.container(border=True):
-                st.markdown(f"**{title}**")
-                st.caption(description)
-                st.caption(f"Xem tại {destination}")
+        for start in range(0, len(groups), 3):
+            columns = st.columns(3)
+            for column, (title, description, destination) in zip(columns, groups[start : start + 3]):
+                column.markdown(
+                    f"<div class='ts-feature'><b>{escape(title)}</b><p>{escape(description)}</p>"
+                    f"<span>Xem tại {escape(destination)}</span></div>",
+                    unsafe_allow_html=True,
+                )
+
+
+def _render_guides() -> None:
     with st.expander("Bắt đầu", expanded=True):
         st.markdown("""
 - Chọn phiên và tài khoản mô phỏng trong thanh bên để xem danh mục.
@@ -81,7 +103,7 @@ Cảnh báo margin giúp giải thích tỷ lệ an toàn, nghĩa vụ bổ sung
 
 
 def _render_account_explanations() -> None:
-    st.markdown("#### Giải thích dữ liệu tài khoản")
+    section_title("Giải thích dữ liệu tài khoản", "bulb")
     _, session_id, account_id, verified = selected_scope()
     topics = {"buying-power": "Tiền và sức mua", "analytics": "Chỉ tiêu Analytics", "order": "Lệnh gần nhất", "execution": "Giao dịch gần nhất", "settlement": "Nghĩa vụ thanh toán", "snapshot": "NAV đã ghi nhận", "position": "Vị thế chứng khoán", "risk": "Cảnh báo đã ghi nhận"}
     topic = st.selectbox("Nội dung", list(topics), format_func=topics.get, key="learning_topic")
