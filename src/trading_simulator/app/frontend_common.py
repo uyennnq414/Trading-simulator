@@ -181,7 +181,8 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
             else "Chế độ mô phỏng chưa bật"
         )
         st.markdown(
-            "<div class='brand-mark'><span class='brand-bars'><i></i><i></i><i></i></span><span>TRADING<br>SIMULATOR</span></div>"
+            "<div class='brand-mark'><span class='brand-bars'><i></i><i></i><i></i></span>"
+            "<span class='brand-text'>TRADING<br>SIMULATOR</span></div>"
             f"<div class='sim-badge'>{mode_badge}</div>",
             unsafe_allow_html=True,
         )
@@ -194,7 +195,11 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
             app_version = version("trading-simulator")
         except PackageNotFoundError:
             app_version = "chưa xác định"
-        st.markdown(f"<div class='sidebar-landscape'></div><div class='app-version'>v{escape(app_version)}</div>", unsafe_allow_html=True)
+        st.markdown(
+            f"<div class='sidebar-landscape'>{_SIDEBAR_LANDSCAPE_SVG}</div>"
+            f"<div class='app-version'>v{escape(app_version)}</div>",
+            unsafe_allow_html=True,
+        )
 
 
 def _render_scope_controls(client: BackendClient) -> None:
@@ -343,52 +348,117 @@ def _clear_loaded_scope() -> None:
     st.session_state["terminal_active_scope_autoloaded"] = False
 
 
+_ICONS = {
+    "user": '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>',
+    "calendar": '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3v4M16 3v4M3.5 10h17"/></svg>',
+    "database": '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7.5" ry="3"/><path d="M4.5 6v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V6M4.5 12v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6"/></svg>',
+    "bell": '<svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>',
+    "chevron": '<svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>',
+    "chart": '<svg viewBox="0 0 24 24" class="solid"><rect x="3" y="13" width="4.5" height="8" rx="1.5"/><rect x="9.75" y="8" width="4.5" height="13" rx="1.5"/><rect x="16.5" y="3" width="4.5" height="18" rx="1.5"/></svg>',
+    "swap": '<svg viewBox="0 0 24 24"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg>',
+    "wallet": '<svg viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="13.5" rx="2.5"/><path d="M8 6.5V4.5h8v2M3 12h18"/></svg>',
+    "analytics": '<svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
+    "book": '<svg viewBox="0 0 24 24"><path d="M12 6.5C10 5 7 4.5 3 5v14c4-.5 7 0 9 1.5 2-1.5 5-2 9-1.5V5c-4-.5-7 0-9 1.5zM12 6.5v14"/></svg>',
+}
+
+_PAGE_ICONS = {
+    "Market Watch": "chart",
+    "Trading Terminal": "swap",
+    "Portfolio": "wallet",
+    "Analytics": "analytics",
+    "Learning": "book",
+}
+
+_SIDEBAR_LANDSCAPE_SVG = (
+    '<svg viewBox="0 0 240 200" preserveAspectRatio="xMidYMax slice" aria-hidden="true">'
+    '<g fill="#cfeee2" opacity=".75">'
+    '<rect x="150" y="70" width="6" height="22" rx="2"/><rect x="152.5" y="62" width="1" height="38"/>'
+    '<rect x="172" y="52" width="6" height="26" rx="2"/><rect x="174.5" y="44" width="1" height="42"/>'
+    '<rect x="194" y="40" width="6" height="20" rx="2"/><rect x="196.5" y="30" width="1" height="38"/>'
+    '<rect x="128" y="88" width="6" height="18" rx="2"/><rect x="130.5" y="80" width="1" height="32"/>'
+    '</g>'
+    '<path d="M0 130 C60 95 120 120 170 105 S230 95 240 100 V200 H0Z" fill="#dff3ea"/>'
+    '<path d="M0 160 C50 130 110 150 160 140 S220 130 240 138 V200 H0Z" fill="#c4e9d8"/>'
+    '<path d="M0 185 C70 165 140 182 240 170 V200 H0Z" fill="#a9dcc3"/>'
+    '<rect x="38" y="138" width="5" height="34" rx="2" fill="#7a5c3e"/>'
+    '<circle cx="40.5" cy="128" r="20" fill="#6cbf6a"/><circle cx="30" cy="136" r="12" fill="#5fb15e"/>'
+    '<circle cx="52" cy="134" r="13" fill="#7ccc76"/>'
+    '</svg>'
+)
+
+
+def icon(name: str) -> str:
+    return f"<span class='ts-icon'>{_ICONS.get(name, '')}</span>"
+
+
 def render_topbar(page_name: str, client: BackendClient) -> None:
     settings = frontend_settings()
     status, session_id, account_id, _ = selected_scope()
-    safe_session = escape(short_id(session_id)) if session_id else "Chưa chọn session"
-    safe_account = escape(short_id(account_id)) if account_id else "chưa chọn"
+    current = st.session_state.get("frontend_current_session")
+    session_name = None
+    if isinstance(current, dict) and current.get("created_at"):
+        try:
+            created = datetime.fromisoformat(str(current["created_at"]).replace("Z", "+00:00"))
+            session_name = f"SIM-{created:%Y%m%d}"
+        except ValueError:
+            session_name = None
+    session_label = escape(str(session_name)) if session_name else (
+        escape(short_id(session_id)) if session_id else "Chưa chọn phiên"
+    )
+    account_label = escape(short_id(account_id)) if account_id else "Chưa chọn"
     source = settings.market_data_source.upper()
-    current_connection = client.get("/market/ssi/status") if source == "SSI" else None
-    connection_data = current_connection.data if isinstance(current_connection, ApiResponse) and current_connection.ok and isinstance(current_connection.data, dict) else {}
     safe_source = source if source in {"SSI", "FAKE"} else "Chưa xác nhận"
-    first, second, third, fourth = st.columns([2.0, 2.2, 2.8, 2.6])
-    with first:
-        st.markdown(f"<div class='top-chip blue-chip'>Tài khoản · {safe_account}</div>", unsafe_allow_html=True)
-    with second:
-        session_label = {"ACTIVE": "Đang hoạt động", "ARCHIVED": "Đã lưu trữ"}.get(status, "Chưa xác nhận")
-        st.markdown(f"<div class='top-chip'>Phiên · {session_label}</div>", unsafe_allow_html=True)
-        st.caption(safe_session)
-    with third:
-        st.markdown(
-            f"<div class='top-chip blue-chip'>Nguồn dữ liệu · {safe_source}</div>",
-            unsafe_allow_html=True,
-        )
-    with fourth:
-        health_state = st.session_state.get("frontend_health")
-        connection = "Đã kết nối" if connection_data.get("websocket_status") == "CONNECTED" or connection_data.get("rest_status") == "CONNECTED" or isinstance(health_state, dict) and health_state.get("ok") else "Chưa xác nhận"
-        mode = "SIMULATION MODE" if settings.simulation_mode else "Chế độ xem"
-        st.markdown(
-            f"<div class='top-chip'>{mode} · {safe_source} · {connection}</div>",
-            unsafe_allow_html=True,
-        )
-        st.caption(datetime.now(_BUSINESS_TZ).strftime("%H:%M · %d/%m/%Y") + " · giờ Việt Nam")
-        if safe_source == "SSI":
-            status_result = client.get("/market/ssi/status")
-            status_data = status_result.data if status_result.ok and isinstance(status_result.data, dict) else {}
-            st.session_state["frontend_market_capabilities"] = status_data
-            rest_status = str(status_data.get("rest_status") or "UNAVAILABLE")
-            ws_status = str(status_data.get("websocket_status") or "BLOCKED")
-            updated = vi_timestamp(status_data.get("updated_at")) if status_data.get("updated_at") else "chưa có dữ liệu"
-            ws_updated_value = status_data.get("websocket_updated_at")
-            ws_updated = vi_timestamp(ws_updated_value) if ws_updated_value else "chưa có dữ liệu"
-            connection_label = "Đã kết nối" if ws_status == "CONNECTED" else "Chưa xác nhận"
-            st.caption(f"Dữ liệu SSI · {connection_label} · cập nhật {ws_updated}")
+
+    status_data: dict[str, Any] = {}
+    if source == "SSI":
+        status_result = client.get("/market/ssi/status")
+        if status_result.ok and isinstance(status_result.data, dict):
+            status_data = status_result.data
+        st.session_state["frontend_market_capabilities"] = status_data
+    health_state = st.session_state.get("frontend_health")
+    connected = (
+        status_data.get("websocket_status") == "CONNECTED"
+        or status_data.get("rest_status") == "CONNECTED"
+        or (isinstance(health_state, dict) and bool(health_state.get("ok")))
+    )
+    ws_updated = status_data.get("websocket_updated_at") or status_data.get("updated_at")
+    connection_title = (
+        "Dữ liệu " + safe_source + (" · Đã kết nối" if connected else " · Chưa xác nhận kết nối")
+        + (f" · cập nhật {vi_timestamp(ws_updated)}" if ws_updated else "")
+    )
+    session_status = f" ({escape(status)})" if status else ""
+    session_class = "chip-green" if status == "ACTIVE" else "chip-muted"
+    now = datetime.now(_BUSINESS_TZ)
+    avatar = escape((account_id[:1] or "S").upper()) if account_id else "S"
+    st.markdown(
+        f"""
+        <div class='ts-topbar'>
+          <div class='ts-topbar-left'>
+            <div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>
+              {icon("user")}<span>Tài khoản: <b>{account_label}</b></span>{icon("chevron")}
+            </div>
+            <div class='ts-chip {session_class}'>{icon("calendar")}<span>Phiên: {session_label}{session_status}</span></div>
+            <div class='ts-chip chip-soft'>{icon("database")}<span>Nguồn dữ liệu: {escape(safe_source)}</span></div>
+          </div>
+          <div class='ts-topbar-right'>
+            <div class='ts-icon-btn {"" if connected else "has-dot"}' title='{escape(connection_title)}'>{icon("bell")}</div>
+            <div class='ts-clock'>{now:%H:%M:%S}<span class='sep'></span>{now:%d/%m/%Y}</div>
+            <div class='ts-avatar'>{avatar}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_page_intro(title: str, description: str) -> None:
-    st.markdown(f"<h1 class='page-title'>{title}</h1>", unsafe_allow_html=True)
-    st.markdown(f"<div class='page-subtitle'>{description}</div>", unsafe_allow_html=True)
+    glyph = _ICONS.get(_PAGE_ICONS.get(title, "chart"), _ICONS["chart"])
+    st.markdown(
+        f"<div class='ts-page-head'><div class='ts-page-icon'>{glyph}</div>"
+        f"<div><h1 class='page-title'>{escape(title)}</h1>"
+        f"<div class='page-subtitle'>{escape(description)}</div></div></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_api_response_error(response: ApiResponse, *, title: str = "Dữ liệu chưa khả dụng") -> None:
@@ -607,67 +677,158 @@ def vi_timestamp(value: object) -> str:
 
 
 def attach_styles() -> None:
-    st.markdown(
-        """
-        <style>
-        :root { color-scheme: light; }
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-        html, body, [class*="css"], .stApp { font-family:Inter, sans-serif; }
-        .stApp { background: #F5F8FA; color: #102B3F; }
-        [data-testid="stHeader"] { background: rgba(245,248,250,.96); }
-        #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stStatusWidget"] { visibility:hidden; }
-        [data-testid="stHeader"], [data-testid="stSidebarHeader"],
-        [data-testid="stSidebarCollapseButton"], [data-testid="stSidebarCollapsedControl"],
-        [data-testid="stExpandSidebarButton"], [data-testid="stExpandSidebarButton"] * {
-          visibility:visible !important; opacity:1 !important;
-        }
-        [data-testid="stSidebarCollapseButton"] button,
-        [data-testid="stSidebarCollapsedControl"] button,
-        [data-testid="stExpandSidebarButton"] {
-          color:#16805d !important; background:#e0f6ed !important;
-          border-radius:10px; border:1px solid #bde8d7;
-        }
-        [data-testid="stSidebarCollapseButton"] span,
-        [data-testid="stExpandSidebarButton"] span { color:#16805d !important; }
-        [data-testid="stSidebarCollapsedControl"], [data-testid="stExpandSidebarButton"] { position:fixed; top:10px; left:12px; z-index:999999; }
-        [data-testid="stSidebar"] { background: #f7fafb; border-right: 1px solid #eaf0f1; }
-        [data-testid="stSidebar"][data-collapsed="false"] { min-width:230px; max-width:260px; }
-        [data-testid="stSidebar"][data-collapsed="true"] { min-width:0 !important; }
-        [data-testid="stSidebarUserContent"] { padding-top:0.5rem; }
-        [data-testid="stSidebar"] [data-testid="stPageLink"] a { border-radius:12px; padding:12px 14px; margin:3px 0; font-weight:650; }
-        [data-testid="stSidebar"] [data-testid="stPageLink"] a[aria-current="page"] { background:linear-gradient(135deg,#5bc99b,#2da97e); color:white; }
-        [data-testid="stSidebarNav"] { padding-top: 1rem; }
-        [data-testid="stSidebarNav"] a { border-radius:14px; color:#102B3F; font-weight:650; margin:4px 10px; }
-        [data-testid="stSidebarNav"] a[aria-current="page"] { background:linear-gradient(135deg,#5bc99b,#2da97e); color:white; box-shadow:0 5px 12px #299e7730; }
-        .block-container { padding-top:2.5rem; padding-bottom:3rem; max-width:none; }
-        .brand-mark { display:flex; gap:.65rem; align-items:center; color:#123e35;
-          font-size:1.05rem; font-weight:800; line-height:1.02; letter-spacing:.02em; }
-        .brand-mark:first-letter { color:#38b98e; font-size:1.6rem; }
-        .brand-bars { display:flex; align-items:end; gap:4px; height:30px; }
-        .brand-bars i { display:block; width:8px; border-radius:5px; background:#66cca1; height:16px; }
-        .brand-bars i:nth-child(2) { height:23px; }.brand-bars i:nth-child(3) { height:30px; background:#35b587; }
-        .sidebar-landscape { height:90px; margin-top:30px; border-radius:22px; background:radial-gradient(ellipse at 15% 100%,#b7e7d8 0 27%,transparent 28%),radial-gradient(ellipse at 90% 105%,#b0e2d6 0 35%,transparent 36%),linear-gradient(165deg,#f6fbfa,#e4f6f1); }
-        .app-version { color:#718096; font-size:.75rem; padding:12px 4px; }
-        .sim-badge { display:inline-block; margin-top:.8rem; padding:.35rem .7rem;
-          border-radius:999px; background:#e0f6ed; color:#16805d; font-size:.7rem;
-          font-weight:800; letter-spacing:.06em; }
-        .eyebrow { color:#138361; font-size:.92rem; font-weight:800; padding-top:.5rem; }
-        .top-chip { display:inline-block; border-radius:999px; padding:.55rem .9rem;
-          background:#e5f5ed; color:#176349; font-size:.78rem; font-weight:700; }
-        .blue-chip { background:#edf4fc; color:#315a81; }
-        .page-title { color:#073D35; font-size:2rem; font-weight:800; margin:.3rem 0 0 0; }
-        .page-subtitle { color:#718096; margin:.15rem 0 1.1rem 0; }
-        [data-testid="stMetric"] { background:#fff; border:1px solid #edf3f1;
-          border-radius:18px; padding:1rem 1.1rem; box-shadow:0 5px 18px rgba(35,74,65,.04); }
-        [data-testid="stMetricLabel"] { color:#5d7077; }
-        div[data-testid="stVerticalBlockBorderWrapper"] { border-color:#e8f0ed; border-radius:16px; background:white; box-shadow:0 4px 16px rgba(16,43,63,.06); }
-        .stButton > button { border-radius:12px; border-color:#dcece6; font-weight:600; }
-        .stButton > button[kind="primary"] { background:#35B587; border-color:#35B587; }
-        [data-testid="stDataFrame"] { border-radius:14px; overflow:hidden; }
-        [data-testid="stExpander"] { background:white; border:1px solid #edf2f4; border-radius:16px; }
-        [data-testid="stTabs"] button { font-weight:600; }
-        @media(max-width:800px) { .block-container { padding-top:1rem; } .page-title {font-size:1.6rem;} }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.markdown(f"<style>{_APP_CSS}</style>", unsafe_allow_html=True)
+
+
+_APP_CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root {
+  color-scheme: light;
+  --ts-green:#2FA97A; --ts-green-2:#35B587; --ts-green-soft:#E3F5EC; --ts-green-ink:#16805D;
+  --ts-red:#E5484D; --ts-red-soft:#FDECEC; --ts-amber:#E3A008; --ts-violet:#C026D3;
+  --ts-ink:#0F2A3A; --ts-muted:#6B7C85; --ts-line:#E7EFEC; --ts-bg:#F6F9F8;
+  --ts-shadow:0 6px 22px rgba(16,43,63,.06);
+}
+html, body, [class*="css"], .stApp, .stApp button, .stApp input { font-family:Inter, system-ui, sans-serif; }
+.stApp { background:var(--ts-bg); color:var(--ts-ink); }
+#MainMenu, footer, [data-testid="stToolbar"], [data-testid="stStatusWidget"], [data-testid="stDecoration"] { visibility:hidden; }
+[data-testid="stHeader"] { background:transparent; height:0; }
+[data-testid="stSidebarCollapseButton"], [data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapsedControl"] { visibility:visible !important; opacity:1 !important; }
+[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] { position:fixed; top:12px; left:12px; z-index:999999; }
+[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] button {
+  color:var(--ts-green-ink) !important; background:var(--ts-green-soft) !important; border-radius:10px; border:1px solid #c7ead9;
+}
+.block-container { padding:1.1rem 1.6rem 3rem 1.6rem; max-width:none; }
+
+/* ---------- Sidebar ---------- */
+[data-testid="stSidebar"] { background:linear-gradient(180deg,#FBFDFC 0%,#F3FAF6 100%); border-right:1px solid var(--ts-line); }
+[data-testid="stSidebar"][data-collapsed="false"] { min-width:256px !important; max-width:256px !important; width:256px !important; }
+[data-testid="stSidebarHeader"] { height:2.2rem; padding:0 .5rem; }
+[data-testid="stSidebarUserContent"] { padding:0 .85rem 0 .85rem !important; display:flex; flex-direction:column; min-height:calc(100vh - 2.4rem); }
+[data-testid="stSidebarUserContent"] > div { flex:1; display:flex; flex-direction:column; }
+.brand-mark { display:flex; gap:.7rem; align-items:center; color:#102B3F; padding:.1rem .3rem 0 .3rem; }
+.brand-text { font-size:1.15rem; font-weight:800; line-height:1.08; letter-spacing:.01em; }
+.brand-bars { display:flex; align-items:flex-end; gap:4px; height:34px; }
+.brand-bars i { display:block; width:8px; border-radius:3px; background:#7BD3AA; height:16px; }
+.brand-bars i:nth-child(2) { height:24px; background:#52C291; }
+.brand-bars i:nth-child(3) { height:34px; background:var(--ts-green); }
+.sim-badge { display:inline-block; margin:.75rem 0 1.4rem 2.2rem; padding:.3rem .75rem; border-radius:999px;
+  background:var(--ts-green-soft); color:var(--ts-green-ink); font-size:.68rem; font-weight:700; letter-spacing:.02em; white-space:nowrap; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a {
+  border-radius:12px; padding:.7rem .95rem; margin:0; gap:.75rem; background:transparent; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a [data-testid="stIconMaterial"] { font-size:1.35rem; color:#3B4C57; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a[aria-current="page"] [data-testid="stIconMaterial"] { color:#fff; }
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap:.35rem; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a p,
+[data-testid="stSidebar"] [data-testid="stPageLink"] a span { color:#102B3F; font-weight:600; font-size:.95rem; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a:hover { background:#EAF6F0; }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a[aria-current="page"] {
+  background:linear-gradient(135deg,#46BE8E,#2C9F73); box-shadow:0 8px 18px rgba(44,159,115,.28); }
+[data-testid="stSidebar"] [data-testid="stPageLink"] a[aria-current="page"] p,
+[data-testid="stSidebar"] [data-testid="stPageLink"] a[aria-current="page"] span { color:#fff !important; }
+[data-testid="stSidebar"] [data-testid="stExpander"] { margin-top:1rem; background:rgba(255,255,255,.7); }
+.sidebar-landscape { margin:1.2rem -.85rem 0 -.85rem; height:190px; overflow:hidden; }
+.sidebar-landscape svg { width:100%; height:100%; display:block; }
+.app-version { color:#7C8C94; font-size:.78rem; padding:.4rem .3rem .6rem .3rem; }
+
+/* ---------- Top bar ---------- */
+.ts-icon { display:inline-flex; width:18px; height:18px; flex:none; }
+.ts-icon svg, .ts-page-icon svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.ts-icon svg.solid, .ts-page-icon svg.solid { fill:currentColor; stroke:none; }
+.ts-topbar { display:flex; align-items:center; justify-content:space-between; gap:1rem; flex-wrap:wrap;
+  padding:.1rem 0 .9rem 0; border-bottom:1px solid var(--ts-line); margin-bottom:1rem; }
+.ts-topbar-left, .ts-topbar-right { display:flex; align-items:center; gap:.7rem; flex-wrap:wrap; }
+.ts-chip { display:inline-flex; align-items:center; gap:.5rem; height:38px; padding:0 1rem; border-radius:999px;
+  font-size:.86rem; font-weight:500; color:var(--ts-ink); white-space:nowrap; }
+.ts-chip b { font-weight:600; }
+.chip-outline { background:#fff; border:1px solid #DDE7E3; }
+.chip-outline .ts-icon:last-child { width:16px; height:16px; color:#5B6B73; margin-left:.4rem; }
+.chip-green { background:var(--ts-green-soft); color:#127452; font-weight:600; }
+.chip-muted { background:#EEF2F4; color:#4F6470; }
+.chip-soft { background:#F1F4F5; color:#24394A; }
+.ts-icon-btn { position:relative; width:38px; height:38px; display:grid; place-items:center; border-radius:50%; color:#3B4C57; }
+.ts-icon-btn .ts-icon { width:21px; height:21px; }
+.ts-icon-btn.has-dot::after { content:""; position:absolute; top:8px; right:9px; width:8px; height:8px; border-radius:50%; background:var(--ts-red); border:2px solid var(--ts-bg); }
+.ts-clock { color:#5B6B73; font-size:.9rem; font-variant-numeric:tabular-nums; display:flex; align-items:center; gap:.7rem; }
+.ts-clock .sep { width:1px; height:16px; background:#D3DDD9; }
+.ts-avatar { width:38px; height:38px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:700;
+  background:linear-gradient(135deg,#46BE8E,#2C9F73); }
+
+/* ---------- Page heading ---------- */
+.ts-page-head { display:flex; align-items:center; gap:1rem; margin:.2rem 0 1.1rem 0; }
+.ts-page-icon { width:54px; height:54px; border-radius:14px; background:#fff; box-shadow:var(--ts-shadow);
+  border:1px solid var(--ts-line); color:var(--ts-green); display:grid; place-items:center; padding:13px; }
+.page-title { color:#0B3B31; font-size:1.85rem !important; font-weight:800 !important; margin:0 !important; padding:0 !important; line-height:1.2 !important; }
+.page-subtitle { color:var(--ts-muted); font-size:.9rem; margin-top:.15rem; }
+
+/* ---------- Cards / widgets ---------- */
+div[data-testid="stVerticalBlockBorderWrapper"], .stVerticalBlock[class*="st-key-card"] {
+  border:1px solid var(--ts-line) !important; border-radius:18px !important; background:#fff; box-shadow:var(--ts-shadow); }
+.stVerticalBlock[class*="st-key-card"] { padding:1.05rem 1.2rem !important; }
+[data-testid="stMetric"] { background:#fff; border:1px solid var(--ts-line); border-radius:16px; padding:.9rem 1.05rem; box-shadow:var(--ts-shadow); }
+[data-testid="stMetricLabel"] { color:#5d7077; }
+.stButton > button, .stFormSubmitButton > button, [data-testid="stPopover"] button {
+  border-radius:12px; border-color:#DDE7E3; font-weight:600; background:#fff; }
+.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] { background:var(--ts-green); border-color:var(--ts-green); color:#fff; }
+[data-testid="stDataFrame"] { border-radius:14px; overflow:hidden; }
+[data-testid="stExpander"] { background:#fff; border:1px solid var(--ts-line); border-radius:16px; }
+[data-testid="stExpander"] details { border:none; }
+[data-testid="stTabs"] button { font-weight:600; }
+.stTextInput input { border-radius:999px; }
+div[data-baseweb="input"] { border-radius:999px; background:#fff; border-color:#DDE7E3; }
+[data-testid="stButtonGroup"] { flex-wrap:nowrap; }
+[data-testid="stButtonGroup"] [role="radiogroup"] { gap:.4rem; flex-wrap:nowrap; overflow:visible; }
+[data-testid="stButtonGroup"] button { border-radius:999px !important; white-space:nowrap; border:1px solid #E1E9E6 !important; background:#fff;
+  padding:.35rem 1rem; min-height:38px; font-weight:500; color:#41535E; box-shadow:0 2px 6px rgba(16,43,63,.05); }
+[data-testid="stButtonGroup"] button[kind$="Active"], [data-testid="stButtonGroup"] button[aria-checked="true"],
+[data-testid="stButtonGroup"] button[aria-pressed="true"] {
+  background:linear-gradient(135deg,#46BE8E,#2C9F73) !important; color:#fff !important; border-color:transparent !important; }
+[data-testid="stButtonGroup"] button[kind$="Active"] *, [data-testid="stButtonGroup"] button[aria-checked="true"] *,
+[data-testid="stButtonGroup"] button[aria-pressed="true"] * { color:#fff !important; }
+
+/* ---------- Market Watch ---------- */
+.mw-index { position:relative; background:#fff; border:1px solid var(--ts-line); border-radius:18px; box-shadow:var(--ts-shadow);
+  padding:1rem 1.2rem .2rem 1.2rem; height:128px; overflow:hidden; }
+.mw-index.up { background:linear-gradient(180deg,#fff 55%,#F2FBF6 100%); }
+.mw-index.down { background:linear-gradient(180deg,#fff 55%,#FEF4F4 100%); }
+.mw-index-name { font-weight:600; font-size:.95rem; color:var(--ts-ink); }
+.mw-index-row { display:flex; justify-content:space-between; align-items:flex-start; gap:.5rem; }
+.mw-index-value { font-size:1.75rem; font-weight:700; letter-spacing:-.01em; margin-top:.05rem; }
+.mw-index-change { font-size:.85rem; font-weight:600; margin-top:.9rem; white-space:nowrap; }
+.mw-index svg.spark { position:absolute; left:0; right:0; bottom:0; width:100%; height:56px; }
+.mw-index-meta { position:absolute; left:1.2rem; bottom:.45rem; font-size:.72rem; color:var(--ts-muted); }
+.up-text { color:var(--ts-green) !important; } .down-text { color:var(--ts-red) !important; } .ref-text { color:var(--ts-amber) !important; }
+.mw-session { background:linear-gradient(160deg,#fff,#F3FBF7); border:1px solid var(--ts-line); border-radius:18px; box-shadow:var(--ts-shadow);
+  height:128px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:.55rem; text-align:center; padding:.8rem; }
+.mw-session-title { display:flex; align-items:center; gap:.55rem; font-weight:600; color:#0B3B31; }
+.mw-dot { width:16px; height:16px; border-radius:50%; background:var(--ts-green); box-shadow:0 0 0 4px #D6F1E4; position:relative; }
+.mw-dot::after { content:""; position:absolute; left:5px; top:3.5px; width:4px; height:7px; border:solid #fff; border-width:0 2px 2px 0; transform:rotate(45deg); }
+.mw-dot.off { background:#A5B3BA; box-shadow:0 0 0 4px #EAEFF1; }
+.mw-dot.off::after { display:none; }
+.mw-session-boards { font-size:.82rem; color:#24394A; letter-spacing:.02em; }
+.mw-session-time { font-size:.8rem; color:var(--ts-muted); }
+.mw-card-title { display:flex; align-items:center; gap:.6rem; font-weight:700; font-size:1.02rem; color:var(--ts-ink); margin-bottom:.4rem; }
+.mw-card-title .ts-icon { width:30px; height:30px; padding:6px; border-radius:50%; background:#F1F5F4; color:#3B4C57; }
+.mw-card-title .mw-link { margin-left:auto; font-size:.8rem; font-weight:600; color:var(--ts-green-ink); }
+.mw-sym-head { display:flex; align-items:baseline; gap:.6rem; }
+.mw-sym { font-size:1.45rem; font-weight:800; color:var(--ts-ink); }
+.mw-sym-name { font-size:.8rem; color:var(--ts-muted); }
+.mw-sym-price { display:flex; align-items:baseline; gap:.8rem; margin:.1rem 0 .3rem 0; }
+.mw-sym-price .big { font-size:2rem; font-weight:700; }
+.mw-sym-price .chg { font-size:.9rem; font-weight:600; }
+.mw-sector { display:grid; grid-template-columns: 1.25fr 1fr auto; align-items:center; gap:.8rem; padding:.42rem 0; font-size:.86rem; }
+.mw-bar { height:10px; border-radius:999px; background:#EEF3F1; overflow:hidden; }
+.mw-bar > i { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,#4CC08F,#2FA97A); }
+.mw-bar.neg > i { background:linear-gradient(90deg,#F26B70,#E5484D); }
+.mw-sector b { font-weight:600; min-width:3.8rem; text-align:right; }
+.mw-empty { color:var(--ts-muted); font-size:.86rem; padding:.8rem 0; }
+.mw-promo { position:relative; border-radius:18px; height:100%; min-height:196px; padding:1.5rem 1.5rem 1.5rem 9.5rem; overflow:hidden;
+  background:radial-gradient(ellipse at 10% 120%,#BFE8D4 0 30%,transparent 31%),radial-gradient(ellipse at 95% 130%,#CBEEDD 0 40%,transparent 41%),linear-gradient(160deg,#F1FBF6,#E2F5EC);
+  border:1px solid var(--ts-line); }
+.mw-promo h3 { font-size:1.25rem !important; font-weight:700 !important; color:#0B3B31; line-height:1.3 !important; margin:0 0 .5rem 0 !important; padding:0 !important; }
+.mw-promo p { color:#5B6B73; font-size:.84rem; margin:0; }
+.mw-promo svg { position:absolute; left:1.1rem; bottom:.6rem; width:120px; height:150px; }
+.st-key-mw_quotes [data-testid="stDataFrame"] { border:none; }
+@media(max-width:900px) { .block-container { padding:1rem .8rem; } .page-title { font-size:1.5rem !important; } .ts-clock { display:none; } }
+"""

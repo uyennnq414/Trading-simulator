@@ -46,6 +46,7 @@ page_groups = {
         ]
     }
 navigation = st.navigation(page_groups, position="hidden")
+st.session_state["_frontend_pages"] = page_groups["MÔ PHỎNG"]
 
 attach_styles()
 client = api_client()

@@ -2,6 +2,7 @@
 
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from html import escape
 from typing import Any
 from time import monotonic
 
@@ -18,6 +19,7 @@ from trading_simulator.app.frontend_common import (
     format_vi_decimal,
     format_vi_integer,
     frontend_settings,
+    icon,
     render_api_response_error,
     render_page_intro,
     render_ssi_observations,
@@ -26,7 +28,6 @@ from trading_simulator.app.frontend_common import (
     vi_timestamp,
 )
 
-
 # Index codes not verified by the existing application contract remain blocked.
 _INDEXES = (
     ("VN-Index", "VN-INDEX"),
@@ -34,52 +35,150 @@ _INDEXES = (
     ("HNX-Index", "HNX-INDEX"),
     ("UPCoM-Index", "UPCOM-INDEX"),
 )
+# The overview row mirrors the design: three headline indexes and a session card.
+_HEADLINE_INDEXES = (
+    ("VN-Index", "VN-INDEX"),
+    ("HNX-Index", "HNX-INDEX"),
+    ("UPCoM-Index", "UPCOM-INDEX"),
+)
 _EXCHANGES = ("Tất cả", "HOSE", "HNX", "UPCOM")
+_EXCHANGE_LABELS = {"Tất cả": "Tất cả", "HOSE": "HOSE", "HNX": "HNX", "UPCOM": "UPCoM"}
+# Chart ranges -> (SSI time frame, calendar days requested, keep only last trading day)
+_CHART_RANGES = {
+    "1D": ("5m", 5, True),
+    "1W": ("30m", 7, False),
+    "1M": ("1d", 31, False),
+    "3M": ("1d", 92, False),
+    "6M": ("1d", 183, False),
+    "1Y": ("1d", 366, False),
+}
+_UP, _DOWN, _REF, _CEIL, _FLOOR = "#2FA97A", "#E5484D", "#D99A06", "#C026D3", "#0F2A3A"
 
 
 def render() -> None:
     client: BackendClient = st.session_state["_frontend_api_client"]
     render_page_intro(
         "Market Watch",
-        "Theo dõi chỉ số, giá và khối lượng giao dịch theo dữ liệu thị trường hiện có.",
+        "Theo dõi thị trường và biến động giá trong phiên giao dịch mô phỏng.",
     )
     index_slots = _render_indexes(client)
     if frontend_settings().market_data_source.upper() == "SSI":
-        left, right = st.columns([3, 2], gap="medium")
+        left, right = st.columns([1.62, 1], gap="medium")
         with left:
-            with st.container(border=True):
-                _render_ssi_local_quotes(client)
-            with st.expander("Tìm kiếm và lọc Security Catalog", expanded=False):
-                _render_ssi_catalog(client)
+            rows = _render_ssi_local_quotes(client)
         with right:
-            with st.container(border=True):
-                _render_latest_quote_lookup(client)
-                _render_ssi_ohlc(client, selected_symbol=st.session_state.get("ssi_latest_quote_loaded_symbol"))
-        with st.expander("Market Session và trạng thái mã", expanded=False):
-            _render_market_sessions(client)
-        with st.expander("Danh sách chỉ số", expanded=False):
-            if st.button("Làm mới danh sách chỉ số", key="market_index_list_load") or "market_index_list_result" not in st.session_state:
-                st.session_state["market_index_list_result"] = client.get("/market/ssi/index-list")
-            index_list = st.session_state.get("market_index_list_result")
-            if isinstance(index_list, ApiResponse) and index_list.ok and isinstance(index_list.data, dict):
-                st.dataframe(pd.DataFrame([
-                    {"Mã": row.get("index"), "Tên chỉ số": row.get("index_name"), "Sàn": row.get("board")}
-                    for row in index_list.data.get("items", []) if isinstance(row, dict)
-                ]), hide_index=True, use_container_width=True)
-            else:
-                st.caption("Chọn tải để xem danh sách chỉ số.")
-        _render_ssi_securities_summary(client)
-        render_exchange_rules(client, key="market_rules", symbol=st.session_state.get("ssi_latest_quote_loaded_symbol") or "")
-        with st.container(border=True):
-            st.markdown("#### Tiếp tục rèn luyện kỹ năng đầu tư")
-            st.caption("Xem Learning để tìm hiểu lệnh mô phỏng, danh mục và các cảnh báo.")
+            with st.container(key="card_mw_detail"):
+                _render_symbol_detail(client, rows)
+        st.write("")
+        sector_col, promo_col = st.columns([1.62, 1], gap="medium")
+        with sector_col:
+            with st.container(key="card_mw_sector"):
+                _render_sector_moves(rows)
+        with promo_col:
+            _render_learning_promo()
+        st.write("")
+        with st.container(key="card_mw_tools"):
+            st.markdown(
+                f"<div class='mw-card-title'>{icon('analytics')}Công cụ tra cứu nâng cao</div>",
+                unsafe_allow_html=True,
+            )
+            tabs = st.tabs([
+                "Chỉ số theo ngày", "Security Catalog", "Phiên & trạng thái",
+                "Danh sách chỉ số", "Tổng hợp giá", "Quy tắc sàn",
+            ])
+            with tabs[0]:
+                _render_index_history(client)
+            with tabs[1]:
+                _render_ssi_catalog(client)
+            with tabs[2]:
+                _render_market_sessions(client)
+            with tabs[3]:
+                _render_index_list(client)
+            with tabs[4]:
+                _render_ssi_securities_summary(client)
+            with tabs[5]:
+                render_exchange_rules(
+                    client, key="market_rules",
+                    symbol=st.session_state.get("ssi_latest_quote_loaded_symbol") or "",
+                )
     else:
         _render_market_sessions(client)
         _render_quote_search(client)
         _render_security_catalog(client)
         _render_price_history(client)
+        with st.expander("Tra cứu chỉ số theo ngày", expanded=False):
+            _render_index_history(client)
     _sync_current_indexes(client, index_slots)
 
+
+# ---------------------------------------------------------------- helpers
+
+def _to_decimal(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _signed(value: object, *, suffix: str = "") -> str:
+    number = _to_decimal(value)
+    if number is None:
+        return "—"
+    text = format_vi_decimal(abs(number).quantize(Decimal("0.01")), suffix=suffix)
+    return ("+" if number > 0 else "−" if number < 0 else "") + text
+
+
+def _direction(value: object) -> str:
+    number = _to_decimal(value)
+    if number is None or number == 0:
+        return "flat"
+    return "up" if number > 0 else "down"
+
+
+def _price_color(row: dict[str, Any]) -> str:
+    """Colour only; compares API values without deriving new prices."""
+    last = _to_decimal(row.get("last_price"))
+    if last is None:
+        return "#6B7C85"
+    ceiling, floor = _to_decimal(row.get("ceiling")), _to_decimal(row.get("floor"))
+    reference = _to_decimal(row.get("reference_price"))
+    if ceiling is not None and last >= ceiling:
+        return _CEIL
+    if floor is not None and last <= floor:
+        return "#0EA5E9"
+    if reference is not None:
+        return _UP if last > reference else _DOWN if last < reference else _REF
+    direction = _direction(row.get("change_percent"))
+    return {"up": _UP, "down": _DOWN}.get(direction, _REF)
+
+
+def _sparkline(values: list[Decimal], color: str) -> str:
+    if len(values) < 2:
+        return ""
+    low, high = min(values), max(values)
+    span = (high - low) or Decimal(1)
+    width, height = 300, 56
+    points = [
+        (round(i * width / (len(values) - 1), 1), round(float(height - 6 - (v - low) / span * (height - 16)), 1))
+        for i, v in enumerate(values)
+    ]
+    line = " ".join(f"{x},{y}" for x, y in points)
+    area = f"M0,{height} L" + " L".join(f"{x},{y}" for x, y in points) + f" L{width},{height} Z"
+    gid = f"g{abs(hash((color, line))) % 10**8}"
+    return (
+        f"<svg class='spark' viewBox='0 0 {width} {height}' preserveAspectRatio='none'>"
+        f"<defs><linearGradient id='{gid}' x1='0' y1='0' x2='0' y2='1'>"
+        f"<stop offset='0%' stop-color='{color}' stop-opacity='.28'/>"
+        f"<stop offset='100%' stop-color='{color}' stop-opacity='0'/></linearGradient></defs>"
+        f"<path d='{area}' fill='url(#{gid})'/>"
+        f"<polyline points='{line}' fill='none' stroke='{color}' stroke-width='2' vector-effect='non-scaling-stroke'/></svg>"
+    )
+
+
+# ---------------------------------------------------------------- indexes
 
 def _index_day(data: dict[str, Any]) -> date | None:
     value = data.get("trading_date")
@@ -106,67 +205,180 @@ def _valid_index(result: object, code: str) -> bool:
         return False
 
 
-def _render_index_card(label: str, result: object, code: str, *, historical: bool = False) -> None:
-    with st.container(border=True):
-        st.markdown(f"**{label}**")
-        if not _valid_index(result, code):
-            st.metric("Giá trị", "—")
-            st.caption("Chưa có dữ liệu.")
-            return
-        data = result.data
-        st.metric("Giá trị", format_vi_decimal(data.get("value")))
-        st.caption(
-            f"Thay đổi: {format_vi_decimal(data.get('change_points'))} · "
-            f"{format_vi_decimal(data.get('change_percent'), suffix='%')}"
+def _index_trend(client: BackendClient | None, code: str) -> list[Decimal]:
+    """Daily closes for the sparkline; one bounded read per index per business day."""
+    cache = st.session_state.setdefault("market_index_trend_cache", {})
+    signature = (code, business_today())
+    if signature in cache or client is None or frontend_settings().market_data_source.upper() != "SSI":
+        return cache.get(signature, [])
+    result = client.get(
+        "/market/ssi/securities-summary",
+        params={
+            "index": code,
+            "period_start": (business_today() - timedelta(days=45)).isoformat(),
+            "period_end": business_today().isoformat(),
+            "page_index": 1,
+            "page_size": 100,
+        },
+    )
+    closes: list[Decimal] = []
+    if result.ok and isinstance(result.data, dict) and result.data.get("data_status") == "AVAILABLE":
+        rows = [row for row in (result.data.get("data") or []) if isinstance(row, dict)]
+        rows.sort(key=lambda row: _summary_day(row.get("tradingDate")) or date.min)
+        closes = [value for value in (_to_decimal(row.get("close")) for row in rows) if value is not None]
+    cache[signature] = closes
+    return closes
+
+
+def _summary_day(value: object) -> date | None:
+    """SSI summaries use dd/mm/yyyy; ISO dates are accepted too."""
+    text = str(value or "").strip()
+    for pattern in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text[:10], pattern).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _render_index_card(
+    label: str, result: object, code: str, *, historical: bool = False, client: BackendClient | None = None
+) -> None:
+    if not _valid_index(result, code):
+        st.markdown(
+            f"<div class='mw-index'><div class='mw-index-name'>{label}</div>"
+            "<div class='mw-index-value' style='color:#A5B3BA'>—</div>"
+            "<div class='mw-index-meta'>Chưa có dữ liệu.</div></div>",
+            unsafe_allow_html=True,
         )
-        actual_day = _index_day(data)
-        st.caption(f"Phiên {actual_day.strftime('%d/%m/%Y')} · Nguồn {data['source']}")
-        if data.get("cache_updated_at"):
-            st.caption(f"Cập nhật {vi_timestamp(data['cache_updated_at'])}")
-        if not historical and (actual_day < business_today() or data.get("data_basis") == "LAST_AVAILABLE"):
-            st.caption("Dữ liệu phiên gần nhất")
+        return
+    data = result.data
+    direction = _direction(data.get("change_points") if data.get("change_points") is not None else data.get("change_percent"))
+    color = {"up": _UP, "down": _DOWN}.get(direction, _REF)
+    arrow = {"up": "▲", "down": "▼"}.get(direction, "■")
+    change = (
+        f"{arrow} {_signed(data.get('change_points'))} ({_signed(data.get('change_percent'), suffix='%')})"
+    )
+    actual_day = _index_day(data)
+    meta = f"Phiên {actual_day.strftime('%d/%m/%Y')} · {escape(str(data['source']))}"
+    if not historical and (actual_day < business_today() or data.get("data_basis") == "LAST_AVAILABLE"):
+        meta += " · Phiên gần nhất"
+    spark = "" if historical else _sparkline(_index_trend(client, code), color)
+    title = f"Cập nhật {vi_timestamp(data['cache_updated_at'])}" if data.get("cache_updated_at") else ""
+    st.markdown(
+        f"<div class='mw-index {direction}' title='{escape(title)}'>"
+        f"<div class='mw-index-name'>{label}</div>"
+        f"<div class='mw-index-row'><div class='mw-index-value' style='color:{color}'>"
+        f"{format_vi_decimal(_to_decimal(data.get('value')).quantize(Decimal('0.01')))}</div>"
+        f"<div class='mw-index-change' style='color:{color}'>{change}</div></div>"
+        f"{spark if spark else f'<div class=mw-index-meta>{meta}</div>'}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _market_session_card(client: BackendClient) -> None:
+    if "market_sessions_result" not in st.session_state:
+        st.session_state["market_sessions_result"] = client.get("/market/sessions")
+        st.session_state["market_sessions_fetched_at"] = datetime.now(UTC).isoformat()
+    result = st.session_state.get("market_sessions_result")
+    sessions = []
+    if isinstance(result, ApiResponse) and result.ok and isinstance(result.data, dict):
+        sessions = [row for row in result.data.get("sessions") or [] if isinstance(row, dict)]
+    open_states = {"CONTINUOUS", "OPEN", "AUCTION"}
+    is_open = any(row.get("state") in open_states for row in sessions)
+    boards = [str(row.get("exchange")) for row in sessions if row.get("exchange")]
+    boards_text = " | ".join(_EXCHANGE_LABELS.get(board, board) for board in boards) or "HOSE | HNX | UPCoM"
+    if is_open:
+        title = "Phiên giao dịch đang mở"
+    elif sessions:
+        title = "Ngoài phiên giao dịch"
+    else:
+        title = "Chưa có trạng thái phiên"
+    window = _session_window(client)
+    st.markdown(
+        f"<div class='mw-session'><div class='mw-session-title'><span class='mw-dot {'' if is_open else 'off'}'></span>{title}</div>"
+        f"<div class='mw-session-boards'>{escape(boards_text)}</div>"
+        f"<div class='mw-session-time'>{escape(window)}</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _session_window(client: BackendClient) -> str:
+    """Configured trading window from /market/rules (HOSE), cached per business day."""
+    signature = business_today()
+    if st.session_state.get("mw_session_window_day") != signature:
+        result = client.get("/market/rules", params={"exchange": "HOSE"})
+        text = "Lịch phiên chưa xác nhận"
+        if result.ok and isinstance(result.data, dict):
+            windows = (((result.data.get("rules") or {}).get("SESSION") or {}).get("value") or {}).get("windows") or []
+            starts = sorted(str(row.get("start")) for row in windows if isinstance(row, dict) and row.get("start"))
+            ends = sorted(str(row.get("end")) for row in windows if isinstance(row, dict) and row.get("end"))
+            if starts and ends:
+                text = f"{starts[0][:5]} – {ends[-1][:5]}"
+        st.session_state["mw_session_window"] = text
+        st.session_state["mw_session_window_day"] = signature
+    return st.session_state.get("mw_session_window", "")
 
 
 def _render_indexes(client: BackendClient) -> list:
-    st.markdown("#### Chỉ số thị trường")
     source = frontend_settings().market_data_source.upper()
     cache = st.session_state.setdefault("market_current_index_cache", {}).get(source, {})
     slots = []
-    for column, (label, code) in zip(st.columns(len(_INDEXES)), _INDEXES, strict=True):
+    columns = st.columns([1, 1, 1, 0.86], gap="medium")
+    for column, (label, code) in zip(columns, _HEADLINE_INDEXES, strict=False):
         with column:
             slot = st.empty()
             with slot.container():
-                _render_index_card(label, cache.get(code), code)
+                _render_index_card(label, cache.get(code), code, client=client)
             slots.append(slot)
-    with st.expander("Tra cứu chỉ số theo ngày", expanded=False):
-        with st.form("market_index_history_form"):
-            selected_day = st.date_input("Ngày giao dịch", value=business_today() - timedelta(days=1), max_value=business_today(), key="market_index_history_day")
-            submitted = st.form_submit_button("Xem lịch sử")
-        if submitted:
-            results = {}
-            for label, code in _INDEXES:
-                result = client.get(f"/market/index/{code}", params={"trading_date": selected_day.isoformat()})
-                if _valid_index(result, code) and _index_day(result.data) == selected_day:
-                    results[code] = result
-            st.session_state["market_index_history_results"] = (source, selected_day, results)
-        historical = st.session_state.get("market_index_history_results")
-        if historical and historical[:2] == (source, selected_day):
-            for column, (label, code) in zip(st.columns(len(_INDEXES)), _INDEXES, strict=True):
-                with column:
-                    if code in historical[2]:
-                        _render_index_card(label, historical[2][code], code, historical=True)
-                    else:
-                        st.markdown(f"**{label}**")
-                        st.info(f"Chưa có dữ liệu cho ngày {selected_day.strftime('%d/%m/%Y')}.")
-        elif historical:
-            st.caption("Chọn Xem lịch sử để áp dụng ngày đã chọn.")
+    with columns[-1]:
+        _market_session_card(client)
+    st.write("")
     return slots
+
+
+def _render_index_history(client: BackendClient) -> None:
+    source = frontend_settings().market_data_source.upper()
+    with st.form("market_index_history_form"):
+        selected_day = st.date_input("Ngày giao dịch", value=business_today() - timedelta(days=1), max_value=business_today(), key="market_index_history_day")
+        submitted = st.form_submit_button("Xem lịch sử")
+    if submitted:
+        results = {}
+        for label, code in _INDEXES:
+            result = client.get(f"/market/index/{code}", params={"trading_date": selected_day.isoformat()})
+            if _valid_index(result, code) and _index_day(result.data) == selected_day:
+                results[code] = result
+        st.session_state["market_index_history_results"] = (source, selected_day, results)
+    historical = st.session_state.get("market_index_history_results")
+    if historical and historical[:2] == (source, selected_day):
+        for column, (label, code) in zip(st.columns(len(_INDEXES)), _INDEXES, strict=True):
+            with column:
+                if code in historical[2]:
+                    _render_index_card(label, historical[2][code], code, historical=True)
+                else:
+                    st.markdown(f"**{label}**")
+                    st.info(f"Chưa có dữ liệu cho ngày {selected_day.strftime('%d/%m/%Y')}.")
+    elif historical:
+        st.caption("Chọn Xem lịch sử để áp dụng ngày đã chọn.")
+
+
+def _render_index_list(client: BackendClient) -> None:
+    if st.button("Làm mới danh sách chỉ số", key="market_index_list_load") or "market_index_list_result" not in st.session_state:
+        st.session_state["market_index_list_result"] = client.get("/market/ssi/index-list")
+    index_list = st.session_state.get("market_index_list_result")
+    if isinstance(index_list, ApiResponse) and index_list.ok and isinstance(index_list.data, dict):
+        st.dataframe(pd.DataFrame([
+            {"Mã": row.get("index"), "Tên chỉ số": row.get("index_name"), "Sàn": row.get("board")}
+            for row in index_list.data.get("items", []) if isinstance(row, dict)
+        ]), hide_index=True, use_container_width=True)
+    else:
+        st.caption("Chưa tải được danh sách chỉ số.")
 
 
 def _sync_current_indexes(client: BackendClient, slots: list) -> None:
     """Refresh once per source/day after the page has rendered its retained data.
 
-    O(4) requests and bounded session memory. Historical requests use separate
+    O(3) requests and bounded session memory. Historical requests use separate
     state. Empty responses, errors and older trading dates never replace valid cards.
     """
     source = frontend_settings().market_data_source.upper()
@@ -178,7 +390,7 @@ def _sync_current_indexes(client: BackendClient, slots: list) -> None:
     st.session_state["market_current_index_attempt"] = signature
     st.session_state["market_current_index_read_at"] = monotonic()
     cache = st.session_state.setdefault("market_current_index_cache", {}).setdefault(source, {})
-    for slot, (label, code) in zip(slots, _INDEXES, strict=True):
+    for slot, (label, code) in zip(slots, _HEADLINE_INDEXES, strict=True):
         result = client.get(f"/market/index/{code}")
         if _valid_index(result, code):
             current = cache.get(code)
@@ -187,7 +399,7 @@ def _sync_current_indexes(client: BackendClient, slots: list) -> None:
             if incoming_day <= today and (current_day is None or incoming_day >= current_day):
                 cache[code] = result
         with slot.container():
-            _render_index_card(label, cache.get(code), code)
+            _render_index_card(label, cache.get(code), code, client=client)
 
 
 def _render_market_sessions(client: BackendClient) -> None:
@@ -291,14 +503,38 @@ def _render_ssi_connection_status(client: BackendClient) -> None:
         st.caption(f"Market Flag: {data.get('market_flag_status')}")
 
 
-def _render_ssi_local_quotes(client: BackendClient) -> None:
-    st.markdown("#### Bảng giá")
-    with st.form("market_price_filters"):
-        first, second, third = st.columns([1, 2, 1])
-        exchange = first.selectbox("Sàn", _EXCHANGES, key="market_price_exchange")
-        symbols = second.text_input("Mã cần xem", placeholder="Ngăn cách các mã bằng dấu phẩy", key="market_price_symbols").strip().upper()
-        sector = third.text_input("Mã ngành ICB", key="market_price_sector").strip()
-        refresh = st.form_submit_button("Áp dụng / Làm mới")
+# ---------------------------------------------------------------- price board
+
+def _watchlist() -> list[str]:
+    return st.session_state.setdefault("mw_watchlist", [])
+
+
+def _render_ssi_local_quotes(client: BackendClient) -> list[dict[str, Any]]:
+    pills_col, search_col, filter_col, watch_col = st.columns([1.95, 1.85, 0.34, 1.3], gap="small", vertical_alignment="center")
+    with pills_col:
+        exchange = st.segmented_control(
+            "Sàn", _EXCHANGES, format_func=lambda value: _EXCHANGE_LABELS[value],
+            default="Tất cả", key="market_price_exchange", label_visibility="collapsed",
+        ) or "Tất cả"
+    with search_col:
+        symbols = st.text_input(
+            "Tìm mã chứng khoán", placeholder="🔍  Tìm mã chứng khoán… (VD: SSI, FPT)",
+            key="market_price_symbols", label_visibility="collapsed",
+        ).strip().upper().replace(" ", "")
+    with filter_col:
+        with st.popover("", icon=":material/tune:", use_container_width=True, help="Bộ lọc"):
+            sector = st.text_input("Mã ngành ICB", key="market_price_sector").strip()
+            refresh = st.button("Làm mới bảng giá", key="market_price_refresh", use_container_width=True)
+    with watch_col:
+        watch_only = bool(st.session_state.get("mw_watch_only"))
+        if st.button(
+            "Danh mục theo dõi", icon=":material/star:" if watch_only else ":material/star_outline:",
+            key="mw_watch_only_button", use_container_width=True,
+            type="primary" if watch_only else "secondary",
+            help="Chỉ hiển thị các mã đã gắn sao",
+        ):
+            watch_only = not watch_only
+            st.session_state["mw_watch_only"] = watch_only
     signature = (exchange, symbols, sector)
     if refresh or st.session_state.get("ssi_local_quotes_signature") != signature:
         st.session_state["ssi_local_quotes_signature"] = signature
@@ -313,102 +549,312 @@ def _render_ssi_local_quotes(client: BackendClient) -> None:
         st.session_state["ssi_local_quotes_result"] = client.get("/market/quotes", params=params)
         st.session_state["ssi_local_quotes_params"] = params
         st.session_state["ssi_local_quotes_fetched_at"] = datetime.now(UTC).isoformat()
-    result = st.session_state.get("ssi_local_quotes_result")
-    if not isinstance(result, ApiResponse) or not result.ok:
-        render_api_response_error(result, title="Bảng giá")
-        return
-    if not isinstance(result.data, list) or not result.data:
-        render_unavailable("NO_LOCAL_MARKET_DATA_FOR_SSI_SOURCE")
-        if int(st.session_state.get("ssi_local_quotes_offset", 0)) > 0 and st.button("Về trang bảng giá trước"):
-            params = dict(st.session_state.get("ssi_local_quotes_params") or {"limit": 100})
-            params["offset"] = max(0, int(st.session_state["ssi_local_quotes_offset"]) - 100)
-            st.session_state["ssi_local_quotes_offset"] = params["offset"]
-            st.session_state["ssi_local_quotes_result"] = client.get("/market/quotes", params=params)
+
+    with st.container(key="card_mw_quotes"):
+        result = st.session_state.get("ssi_local_quotes_result")
+        if not isinstance(result, ApiResponse) or not result.ok:
+            render_api_response_error(result, title="Bảng giá")
+            return []
+        if not isinstance(result.data, list) or not result.data:
+            render_unavailable("NO_LOCAL_MARKET_DATA_FOR_SSI_SOURCE")
+            if int(st.session_state.get("ssi_local_quotes_offset", 0)) > 0 and st.button("Về trang bảng giá trước"):
+                _load_local_quote_page(client, max(0, int(st.session_state["ssi_local_quotes_offset"]) - 100))
+                st.rerun()
+            return []
+        rows = [row for row in result.data if isinstance(row, dict) and row.get("symbol")]
+        watchlist = _watchlist()
+        visible = [row for row in rows if row["symbol"] in watchlist] if watch_only else rows
+        if not visible:
+            st.markdown("<div class='mw-empty'>Danh mục theo dõi chưa có mã nào trong trang này. Gắn sao một mã ở khung chi tiết bên phải.</div>", unsafe_allow_html=True)
+            return rows
+        _render_price_table(visible, watchlist)
+        offset = int(st.session_state.get("ssi_local_quotes_offset", 0))
+        info, previous, following = st.columns([6, 0.55, 0.55], vertical_alignment="center")
+        info.caption(
+            f"{len(rows)} mã · cập nhật {vi_timestamp(st.session_state.get('ssi_local_quotes_fetched_at'))} · dữ liệu đã lưu gần nhất."
+        )
+        previous_clicked = previous.button("", icon=":material/chevron_left:", key="mw_quotes_prev", disabled=offset == 0, use_container_width=True)
+        following_clicked = following.button("", icon=":material/chevron_right:", key="mw_quotes_next", disabled=len(rows) < 100, use_container_width=True)
+        if previous_clicked or following_clicked:
+            _load_local_quote_page(client, max(0, offset - 100) if previous_clicked else offset + 100)
             st.rerun()
-        return
-    rows = [row for row in result.data if isinstance(row, dict)]
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Mã": row.get("symbol"),
-                    "Sàn": row.get("exchange") or row.get("board") or "—",
-                    "Tham chiếu": format_vi_decimal(row.get("reference_price")),
-                    "Trần": format_vi_decimal(row.get("ceiling")),
-                    "Sàn giá": format_vi_decimal(row.get("floor")),
-                    "Giá quan sát": format_vi_decimal(row.get("last_price")),
-                    "Thay đổi": format_vi_decimal(row.get("change")),
-                    "Thay đổi %": format_vi_decimal(row.get("change_percent")),
-                    "KL gần nhất": format_vi_integer(row.get("last_quantity")),
-                    "KL cả phiên": format_vi_integer(row.get("session_volume")),
-                    "Ngày giao dịch": row.get("trading_date") or "Chưa xác nhận",
-                    "Nguồn": row.get("source"),
-                                        "Trạng thái dữ liệu": "Dữ liệu phiên gần nhất" if row.get("data_basis") == "LAST_AVAILABLE" else "Chưa xác nhận",
-                    "Độ mới": "Dữ liệu phiên gần nhất" if row.get("freshness_status") == "LAST_AVAILABLE" else "Chưa xác nhận",
-                    "Tuổi dữ liệu (giây)": row.get("age_seconds"),
-                    "Cập nhật": vi_timestamp(row.get("received_at_utc") or row.get("observed_at") or row.get("updated_at")),
-                }
-                for row in rows
-            ]
-        ),
+    return rows
+
+
+def _load_local_quote_page(client: BackendClient, offset: int) -> None:
+    params = dict(st.session_state.get("ssi_local_quotes_params") or {"limit": 100})
+    params["offset"] = offset
+    st.session_state["ssi_local_quotes_offset"] = offset
+    st.session_state["ssi_local_quotes_result"] = client.get("/market/quotes", params=params)
+
+
+def _render_price_table(rows: list[dict[str, Any]], watchlist: list[str]) -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "★": "★" if row["symbol"] in watchlist else "☆",
+                "Mã": row.get("symbol"),
+                "Sàn": _EXCHANGE_LABELS.get(str(row.get("exchange") or row.get("board") or ""), row.get("exchange") or row.get("board") or "—"),
+                "Giá TC": _to_decimal(row.get("reference_price")),
+                "Trần": _to_decimal(row.get("ceiling")),
+                "Giá sàn": _to_decimal(row.get("floor")),
+                "Giá hiện tại": _to_decimal(row.get("last_price")),
+                "+/-": _to_decimal(row.get("change")),
+                "+/- (%)": _to_decimal(row.get("change_percent")),
+                "KL": _to_decimal(row.get("session_volume")),
+            }
+            for row in rows
+        ]
+    )
+    for column in ("Giá TC", "Trần", "Giá sàn", "Giá hiện tại", "+/-", "+/- (%)", "KL"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype("float64")
+    colors = [_price_color(row) for row in rows]
+
+    def paint(data: pd.DataFrame) -> pd.DataFrame:
+        styles = pd.DataFrame("", index=data.index, columns=data.columns)
+        styles["★"] = ["color:#F5B301" if value == "★" else "color:#B9C5C1" for value in data["★"]]
+        styles["Mã"] = "font-weight:700;color:#0F2A3A"
+        styles["Giá TC"] = f"color:{_REF}"
+        styles["Trần"] = f"color:{_CEIL}"
+        for column in ("Giá hiện tại", "+/-", "+/- (%)"):
+            styles[column] = [f"color:{color};font-weight:600" for color in colors]
+        return styles
+
+    def number(value: object, *, signed: bool = False, suffix: str = "") -> str:
+        if value is None or pd.isna(value):
+            return "—"
+        if signed:
+            return _signed(value, suffix=suffix)
+        return format_vi_decimal(Decimal(str(value)).quantize(Decimal("0.01")) if suffix else Decimal(str(value)), suffix=suffix)
+
+    styler = frame.style.apply(paint, axis=None).format({
+        "Giá TC": number, "Trần": number, "Giá sàn": number, "Giá hiện tại": number,
+        "+/-": lambda value: number(value, signed=True),
+        "+/- (%)": lambda value: number(value, signed=True, suffix="%"),
+        "KL": lambda value: format_vi_integer(None if pd.isna(value) else int(value)),
+    })
+    event = st.dataframe(
+        styler,
         hide_index=True,
         use_container_width=True,
+        height=min(44 + 40 * len(rows), 446),
+        row_height=40,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="mw_quotes_table",
+        column_config={"★": st.column_config.TextColumn("★", width=36), "Mã": st.column_config.TextColumn(width=70)},
     )
-    st.caption(f"Cập nhật {vi_timestamp(st.session_state.get('ssi_local_quotes_fetched_at'))} · Dữ liệu đã lưu gần nhất.")
-    offset = int(st.session_state.get("ssi_local_quotes_offset", 0))
-    previous, following = st.columns(2)
-    previous_clicked = previous.button("Bảng giá · trang trước", disabled=offset == 0)
-    following_clicked = following.button("Bảng giá · trang tiếp", disabled=len(rows) < 100)
-    if previous_clicked or following_clicked:
-        params = dict(st.session_state.get("ssi_local_quotes_params") or {"limit": 100})
-        offset = max(0, offset - 100) if previous_clicked else offset + 100
-        params["offset"] = offset
-        st.session_state["ssi_local_quotes_offset"] = offset
-        st.session_state["ssi_local_quotes_result"] = client.get("/market/quotes", params=params)
-        st.rerun()
+    selected = getattr(getattr(event, "selection", None), "rows", None) or []
+    if selected and 0 <= selected[0] < len(rows):
+        st.session_state["mw_selected_symbol"] = rows[selected[0]]["symbol"]
 
 
+# ---------------------------------------------------------------- detail panel
 
-def _render_latest_quote_lookup(client: BackendClient) -> None:
-    st.markdown("#### Tra cứu dữ liệu phiên gần nhất")
-    st.caption("Xem giá và độ sâu thị trường theo mã chứng khoán.")
-    if not st.session_state.get("ssi_latest_quote_symbol"):
-        cached = st.session_state.get("ssi_local_quotes_result")
-        if isinstance(cached, ApiResponse) and cached.ok and isinstance(cached.data, list) and cached.data:
-            st.session_state["ssi_latest_quote_symbol"] = cached.data[0].get("symbol") or ""
-    with st.form("ssi_latest_quote_lookup_form"):
-        symbol = st.text_input("Mã chứng khoán", key="ssi_latest_quote_symbol").strip().upper()
-        submitted = st.form_submit_button("Tải dữ liệu gần nhất", use_container_width=True)
-    if submitted or (symbol and st.session_state.get("ssi_latest_quote_loaded_symbol") != symbol):
-        if not symbol:
-            st.session_state["ssi_latest_quote_result"] = ApiResponse(
-                False, 422, message="Nhập mã chứng khoán để tra cứu."
-            )
-            st.session_state["ssi_latest_quote_loaded_symbol"] = None
-        else:
-            st.session_state["ssi_latest_quote_result"] = client.get(f"/market/quotes/{symbol}")
-            st.session_state["ssi_latest_quote_loaded_symbol"] = symbol
-            st.session_state["ssi_latest_quote_fetched_at"] = datetime.now(UTC).isoformat()
-            st.session_state["ssi_latest_quote_status"] = client.get(
-                f"/market/securities/{symbol}/status"
-            )
-    result = st.session_state.get("ssi_latest_quote_result")
-    if st.session_state.get("ssi_latest_quote_loaded_symbol") != symbol:
-        render_unavailable("Nhập mã và tải dữ liệu; không tự tạo hoặc chọn mã mẫu.")
+def _render_symbol_detail(client: BackendClient, rows: list[dict[str, Any]]) -> None:
+    symbols = [row["symbol"] for row in rows]
+    symbol = st.session_state.get("mw_selected_symbol")
+    if symbol not in symbols:
+        symbol = st.session_state.get("ssi_latest_quote_loaded_symbol") if st.session_state.get("ssi_latest_quote_loaded_symbol") in symbols else (symbols[0] if symbols else None)
+    if not symbol:
+        st.markdown("<div class='mw-card-title'>Chi tiết mã</div><div class='mw-empty'>Chọn một mã trong bảng giá để xem biểu đồ.</div>", unsafe_allow_html=True)
         return
+    st.session_state["mw_selected_symbol"] = symbol
+    if st.session_state.get("ssi_latest_quote_loaded_symbol") != symbol or "ssi_latest_quote_result" not in st.session_state:
+        st.session_state["ssi_latest_quote_result"] = client.get(f"/market/quotes/{symbol}")
+        st.session_state["ssi_latest_quote_loaded_symbol"] = symbol
+        st.session_state["ssi_latest_quote_fetched_at"] = datetime.now(UTC).isoformat()
+    result = st.session_state.get("ssi_latest_quote_result")
+    detail = result.data if isinstance(result, ApiResponse) and result.ok and isinstance(result.data, dict) else {}
+    row = {**next((item for item in rows if item["symbol"] == symbol), {}), **{k: v for k, v in detail.items() if v is not None}}
+    name = row.get("name") or _catalog_name(client, symbol) or ""
+    color = _price_color(row)
+    direction = _direction(row.get("change_percent") if row.get("change_percent") is not None else row.get("change"))
+    arrow = {"up": "▲", "down": "▼"}.get(direction, "")
+    change_parts = []
+    if row.get("change") is not None:
+        change_parts.append(_signed(row.get("change")))
+    if row.get("change_percent") is not None:
+        change_parts.append(f"({_signed(row.get('change_percent'), suffix='%')})")
+
+    head, link = st.columns([3, 1.3], vertical_alignment="top")
+    with head:
+        st.markdown(
+            f"<div class='mw-sym-head'><span class='mw-sym'>{escape(symbol)}</span>"
+            f"<span class='mw-sym-name'>{escape(str(name))}</span></div>"
+            f"<div class='mw-sym-price'><span class='big' style='color:{color}'>{format_vi_decimal(row.get('last_price'))}</span>"
+            f"<span class='chg' style='color:{color}'>{arrow} {' '.join(change_parts)}</span></div>",
+            unsafe_allow_html=True,
+        )
+    with link:
+        if st.button("Xem chi tiết", icon=":material/arrow_forward:", key="mw_open_terminal", use_container_width=True):
+            st.switch_page(_terminal_page())
+        watchlist = _watchlist()
+        starred = symbol in watchlist
+        if st.button("Bỏ theo dõi" if starred else "Theo dõi", icon=":material/star:" if starred else ":material/star_outline:", key="mw_toggle_watch", use_container_width=True):
+            if starred:
+                watchlist.remove(symbol)
+            else:
+                watchlist.append(symbol)
+            st.rerun()
+
+    chart_range = st.segmented_control(
+        "Khung thời gian", list(_CHART_RANGES), default="1D", key="mw_chart_range", label_visibility="collapsed",
+    ) or "1D"
+    _render_candles(client, symbol, chart_range)
+    with st.expander("Độ sâu thị trường và thông tin nguồn", expanded=False):
+        if detail:
+            render_ssi_observations(detail)
+            st.caption(f"Dữ liệu phiên gần nhất · Cập nhật {vi_timestamp(detail.get('updated_at'))}")
+        else:
+            render_api_response_error(result, title="Dữ liệu giá gần nhất")
+
+
+def _terminal_page():
+    for page in st.session_state.get("_frontend_pages", []):
+        if getattr(page, "title", None) == "Trading Terminal":
+            return page
+    raise RuntimeError("Trading Terminal page is not registered")
+
+
+def _catalog_name(client: BackendClient, symbol: str) -> str | None:
+    names = st.session_state.setdefault("mw_symbol_names", {})
+    if symbol not in names:
+        result = client.get("/market/securities", params={"query": symbol, "limit": 5, "offset": 0})
+        items = result.data.get("items") if result.ok and isinstance(result.data, dict) else []
+        match = next((item for item in items or [] if isinstance(item, dict) and item.get("symbol") == symbol), {})
+        names[symbol] = match.get("name")
+    return names.get(symbol)
+
+
+def _render_candles(client: BackendClient, symbol: str, chart_range: str) -> None:
+    time_frame, days, last_day_only = _CHART_RANGES[chart_range]
+    signature = (symbol, chart_range, business_today())
+    cache = st.session_state.setdefault("mw_chart_cache", {})
+    if signature not in cache:
+        if len(cache) > 24:
+            cache.clear()
+        cache[signature] = client.get(
+            f"/market/ssi/ohlc/{symbol}",
+            params={
+                "period_start": (business_today() - timedelta(days=days)).isoformat(),
+                "period_end": business_today().isoformat(),
+                "time_frame": time_frame,
+                "page_index": 1,
+                "page_size": 500,
+            },
+        )
+    result = cache[signature]
     if not isinstance(result, ApiResponse) or not result.ok or not isinstance(result.data, dict):
-        render_api_response_error(result, title="Dữ liệu giá gần nhất")
+        render_api_response_error(result, title="Biểu đồ giá")
         return
     data = result.data
-    render_ssi_observations(data)
-    left, right = st.columns(2)
-    left.metric(
-        "Giá quan sát (đơn vị nguồn)",
-        format_vi_decimal(data.get("last_price")),
+    points = [row for row in data.get("points") or [] if isinstance(row, dict)]
+    if data.get("data_status") != "AVAILABLE" or not points:
+        st.markdown("<div class='mw-empty'>Chưa có dữ liệu biểu đồ cho khung thời gian này.</div>", unsafe_allow_html=True)
+        return
+    try:
+        stamps = [str(row.get("time") or row.get("trading_date")) for row in points]
+        if last_day_only:
+            last_day = str(points[-1].get("trading_date"))
+            keep = [i for i, row in enumerate(points) if str(row.get("trading_date")) == last_day]
+            points = [points[i] for i in keep]
+            stamps = [stamps[i] for i in keep]
+        opens = [float(Decimal(row["open"])) for row in points]
+        highs = [float(Decimal(row["high"])) for row in points]
+        lows = [float(Decimal(row["low"])) for row in points]
+        closes = [float(Decimal(row["close"])) for row in points]
+        volumes = [float(row.get("volume") or 0) for row in points]
+    except (KeyError, InvalidOperation, ValueError, TypeError) as exc:
+        render_unavailable(f"SSI_OHLC_VISUALIZATION_INVALID · {type(exc).__name__}")
+        return
+    bar_colors = ["rgba(47,169,122,.35)" if c >= o else "rgba(229,72,77,.35)" for o, c in zip(opens, closes)]
+    figure = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.76, 0.24], vertical_spacing=0.02,
+                           specs=[[{"secondary_y": False}], [{"secondary_y": False}]])
+    positions = list(range(len(points)))
+    figure.add_trace(go.Candlestick(
+        x=positions, text=stamps, open=opens, high=highs, low=lows, close=closes, name="Giá",
+        increasing=dict(line=dict(color=_UP, width=1), fillcolor=_UP),
+        decreasing=dict(line=dict(color=_DOWN, width=1), fillcolor=_DOWN),
+    ), row=1, col=1)
+    figure.add_trace(go.Bar(x=positions, y=volumes, marker_color=bar_colors, name="Khối lượng"), row=2, col=1)
+    last = closes[-1]
+    figure.add_hline(y=last, line=dict(color=_UP, width=1, dash="dot"), row=1, col=1)
+    figure.add_annotation(
+        x=1, xref="paper", y=last, yref="y", text=f"&nbsp;{format_vi_decimal(Decimal(str(last)))}&nbsp;&nbsp;", showarrow=False,
+        xanchor="left", xshift=0, font=dict(color="white", size=11), bgcolor=_UP if closes[-1] >= opens[0] else _DOWN, borderpad=4,
     )
-    right.metric("Ngày dữ liệu", str(data.get("trading_date") or vi_timestamp(data.get("observed_at"))))
-    st.caption(f"Dữ liệu phiên gần nhất · Cập nhật {vi_timestamp(data.get('updated_at'))}")
+    figure.update_layout(
+        height=250, margin={"l": 0, "r": 8, "t": 8, "b": 0}, showlegend=False, bargap=0.25,
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="Inter, sans-serif", size=11, color="#41535E"),
+        xaxis_rangeslider_visible=False, hovermode="x unified", separators=",.",
+    )
+    step = max(1, len(points) // 5)
+    tick_positions = positions[::step]
+    figure.update_xaxes(
+        showgrid=False, showline=False, tickangle=0, range=[-0.8, len(points) - 0.2],
+        tickvals=tick_positions, ticktext=[stamps[i] for i in tick_positions],
+    )
+    figure.update_xaxes(showticklabels=False, row=1, col=1)
+    figure.update_yaxes(side="right", gridcolor="#EEF3F1", zeroline=False, tickformat=",~f", ticklabelstandoff=8, row=1, col=1)
+    figure.update_yaxes(visible=False, row=2, col=1)
+    st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
+    st.caption(f"Nguồn SSI · khung {data.get('time_frame') or time_frame} · {len(points)} nến")
 
+
+# ---------------------------------------------------------------- bottom cards
+
+def _render_sector_moves(rows: list[dict[str, Any]]) -> None:
+    st.markdown(f"<div class='mw-card-title'>{icon('database')}Diễn biến ngành</div>", unsafe_allow_html=True)
+    groups: dict[str, list[Decimal]] = {}
+    for row in rows:
+        name = row.get("sector_name")
+        value = _to_decimal(row.get("change_percent"))
+        if name and value is not None:
+            groups.setdefault(str(name), []).append(value)
+    if not groups:
+        st.markdown("<div class='mw-empty'>Chưa có dữ liệu ngành cho các mã trong bảng giá.</div>", unsafe_allow_html=True)
+        return
+    # Simple display average of API change percentages for symbols on the current page.
+    averages = sorted(
+        ((name, sum(values) / len(values)) for name, values in groups.items()),
+        key=lambda item: item[1], reverse=True,
+    )[:5]
+    scale = max(abs(value) for _, value in averages) or Decimal(1)
+    html = []
+    for name, value in averages:
+        width = max(4, int(abs(value) / scale * 80))
+        negative = value < 0
+        html.append(
+            f"<div class='mw-sector'><span>{escape(name)}</span>"
+            f"<div class='mw-bar {'neg' if negative else ''}'><i style='width:{width}%'></i></div>"
+            f"<b class='{'down-text' if negative else 'up-text'}'>{_signed(value, suffix='%')}</b></div>"
+        )
+    st.markdown("".join(html), unsafe_allow_html=True)
+    st.caption("Trung bình % thay đổi của các mã trên trang bảng giá hiện tại.")
+
+
+_PROMO_SVG = (
+    "<svg viewBox='0 0 120 150' aria-hidden='true'>"
+    "<rect x='52' y='40' width='12' height='40' rx='3' fill='#7BD3AA'/>"
+    "<rect x='70' y='22' width='12' height='58' rx='3' fill='#52C291'/>"
+    "<rect x='88' y='4' width='12' height='76' rx='3' fill='#2FA97A'/>"
+    "<path d='M30 150 C20 120 40 110 60 112 S100 120 108 150Z' fill='#9AA7A3'/>"
+    "<path d='M40 150 C38 132 52 124 66 128 S92 136 96 150Z' fill='#B9C4C0'/>"
+    "<path d='M60 118 C60 100 58 92 58 84' stroke='#2E8B57' stroke-width='3' fill='none'/>"
+    "<path d='M58 98 C44 96 38 86 40 76 C52 78 58 86 58 98Z' fill='#5FB15E'/>"
+    "<path d='M59 90 C70 84 80 86 84 78 C74 72 62 78 59 90Z' fill='#7CCC76'/>"
+    "</svg>"
+)
+
+
+def _render_learning_promo() -> None:
+    st.markdown(
+        f"<div class='mw-promo'>{_PROMO_SVG}<h3>Tiếp tục rèn luyện<br>kỹ năng đầu tư</h3>"
+        "<p>Giao dịch, theo dõi danh mục và phân tích hiệu quả trong môi trường an toàn.</p></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def _render_quote_search(client: BackendClient) -> None:
@@ -783,103 +1229,6 @@ def _render_ssi_securities_summary(client: BackendClient) -> None:
                 st.caption(
                     f"Nguồn SSI · Trang {page_number} · Cập nhật {vi_timestamp(st.session_state.get('ssi_summary_fetched_at'))}"
                 )
-
-
-def _render_ssi_ohlc(client: BackendClient, *, selected_symbol: str | None = None) -> None:
-    st.markdown("#### Biểu đồ giá và khối lượng")
-    page = st.session_state.get("frontend_previous_page", "Market Watch")
-    symbol_key = f"ssi_ohlc_symbol_{page}"
-    selection_key = f"ssi_ohlc_selected_{page}"
-    if selected_symbol and (st.session_state.get(selection_key) != selected_symbol or symbol_key not in st.session_state):
-        st.session_state[symbol_key] = selected_symbol
-        st.session_state[selection_key] = selected_symbol
-        st.session_state.pop("ssi_ohlc_result", None)
-    st.caption("Biểu đồ hiển thị lịch sử giá theo khoảng thời gian đã chọn.")
-    with st.expander("Chọn mã và thời gian", expanded=True):
-        with st.form("ssi_ohlc_form"):
-            first, second, third = st.columns([1.2, 1, 1])
-            symbol = first.text_input("Mã", key=symbol_key).strip().upper()
-            period_start = second.date_input(
-                "Từ ngày", value=business_today() - timedelta(days=30), key="ssi_ohlc_start"
-            )
-            period_end = third.date_input("Đến ngày", value=business_today(), key="ssi_ohlc_end")
-            fourth, fifth, sixth = st.columns([1, 1, 1])
-            time_frame = fourth.selectbox(
-                "Khung thời gian", ["1m", "3m", "5m", "15m", "30m", "1h", "1d"], index=6,
-                key="ssi_ohlc_time_frame",
-            )
-            page_index_text = fifth.text_input(
-                "Trang", key="ssi_ohlc_page_index", value="1"
-            ).strip()
-            page_size = sixth.selectbox("Số dòng", [50, 100, 250, 500], index=1, key="ssi_ohlc_page_size")
-            submitted = st.form_submit_button("Xem biểu đồ", use_container_width=True)
-        if submitted or (selected_symbol and symbol == selected_symbol and "ssi_ohlc_result" not in st.session_state):
-            if not symbol:
-                st.session_state["ssi_ohlc_result"] = ApiResponse(False, 422, message="Nhập mã chứng khoán.")
-            elif not page_index_text.isdigit() or int(page_index_text) < 1:
-                st.session_state["ssi_ohlc_result"] = ApiResponse(
-                    False, 422, message="pageIndex SSI bắt đầu từ 1 theo tài liệu FastConnect V3."
-                )
-            elif period_end < period_start:
-                st.session_state["ssi_ohlc_result"] = ApiResponse(
-                    False, 422, message="Ngày kết thúc phải bằng hoặc sau ngày bắt đầu."
-                )
-            else:
-                st.session_state["ssi_ohlc_result"] = client.get(
-                    f"/market/ssi/ohlc/{symbol}",
-                    params={
-                        "period_start": period_start.isoformat(),
-                        "period_end": period_end.isoformat(),
-                        "time_frame": time_frame,
-                        "page_index": int(page_index_text),
-                        "page_size": int(page_size),
-                    },
-                )
-                st.session_state["ssi_ohlc_fetched_at"] = datetime.now(UTC).isoformat()
-        result = st.session_state.get("ssi_ohlc_result")
-        if not isinstance(result, ApiResponse):
-            render_unavailable("Nhập mã và pageIndex SSI để tải OHLCV.")
-        elif not result.ok:
-            render_api_response_error(result, title="SSI OHLCV")
-        elif isinstance(result.data, dict):
-            response_data = result.data
-            points = response_data.get("points") or []
-            if response_data.get("data_status") != "AVAILABLE" or not points:
-                render_unavailable(str(response_data.get("reason") or "SSI_OHLC_UNAVAILABLE"))
-            else:
-                if response_data.get("cache_coverage") == "PARTIAL":
-                    st.caption("Dữ liệu đã lưu có thể chưa bao phủ toàn bộ khoảng đã chọn. Dữ liệu mới đang được đồng bộ.")
-                try:
-                    dates = [row["trading_date"] for row in points]
-                    opens = [Decimal(row["open"]) for row in points]
-                    highs = [Decimal(row["high"]) for row in points]
-                    lows = [Decimal(row["low"]) for row in points]
-                    closes = [Decimal(row["close"]) for row in points]
-                    figure = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25], vertical_spacing=0.04)
-                    figure.add_trace(go.Candlestick(x=dates, open=opens, high=highs, low=lows, close=closes, name="Giá", increasing_line_color="#35B587", decreasing_line_color="#EF5261"), row=1, col=1)
-                    figure.add_trace(go.Bar(x=dates, y=[row["volume"] for row in points], name="Khối lượng", marker_color="#AFE3CF"), row=2, col=1)
-                    figure.update_layout(xaxis_rangeslider_visible=False, showlegend=False)
-                except (KeyError, InvalidOperation, ValueError) as exc:
-                    render_unavailable(f"SSI_OHLC_VISUALIZATION_INVALID · {type(exc).__name__}")
-                else:
-                    figure.update_layout(
-                        height=360,
-                        margin={"l": 10, "r": 10, "t": 20, "b": 10},
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        plot_bgcolor="rgba(0,0,0,0)",
-                        xaxis_title="Ngày giao dịch",
-                        yaxis_title="Giá",
-                    )
-                    st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
-                    
-                    st.caption(
-                        f"Nguồn SSI · {response_data.get('time_frame')} · tải lúc "
-                        f"{vi_timestamp(st.session_state.get('ssi_ohlc_fetched_at'))}. "
-                        "Dữ liệu giá theo thời gian đã chọn."
-                    )
-                    if response_data.get("cache_updated_at"):
-                        st.caption(f"Dữ liệu đã lưu · Cập nhật {vi_timestamp(response_data['cache_updated_at'])}")
-                    pass
 
 
 def _render_price_history(client: BackendClient) -> None:
