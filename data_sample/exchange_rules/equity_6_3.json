@@ -1,0 +1,60 @@
+{
+  "version": "VN-EQUITY-6.3",
+  "effective_from": "2026-11-25",
+  "effective_to": null,
+  "markets": {
+    "HOSE": {
+      "source_reference": "https://staticfile.hsx.vn/Uploads/UploadDocuments/2453338/HTGD_Quy%20dinh%20can%20biet%20khi%20GDCK%20tren%20HOSE_T2.2026.pdf",
+      "rules": {
+        "BAND": {"rates_by_status": {"ACTIVE": "0.07", "FIRST_TRADING_DAY": "0.20"}},
+        "TICK": {"bands": [{"lower": 0, "upper": 10000, "tick": 10}, {"lower": 10000, "upper": 50000, "tick": 50}, {"lower": 50000, "upper": null, "tick": 100}]},
+        "LOT": {"lot_size": 100, "odd_lot_min": 1, "odd_lot_max": 99, "allow_odd_lot": false},
+        "STATUS": {"allowed_statuses": ["ACTIVE", "FIRST_TRADING_DAY"], "blocked_statuses": []},
+        "SESSION": {
+          "timezone": "Asia/Ho_Chi_Minh",
+          "windows": [
+            {"state": "ATO", "start": "09:00", "end": "09:15", "allowed_order_types": [], "allowed_actions": {"PLACE": false, "AMEND": false, "CANCEL": false, "MATCH": false}},
+            {"state": "CONTINUOUS", "start": "09:15", "end": "11:30", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}},
+            {"state": "CONTINUOUS", "start": "13:00", "end": "14:30", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}},
+            {"state": "ATC", "start": "14:30", "end": "14:45", "allowed_order_types": [], "allowed_actions": {"PLACE": false, "AMEND": false, "CANCEL": false, "MATCH": false}},
+            {"state": "PUT_THROUGH", "start": "14:45", "end": "15:00", "allowed_order_types": [], "allowed_actions": {"PLACE": false, "AMEND": false, "CANCEL": false, "MATCH": false}}
+          ]
+        }
+      }
+    },
+    "HNX": {
+      "source_reference": "https://www.hnx.vn/vi-vn/hoi-dap.html",
+      "rules": {
+        "BAND": {"rates_by_status": {"ACTIVE": "0.10", "FIRST_TRADING_DAY": "0.30"}},
+        "TICK": {"bands": [{"lower": 0, "upper": null, "tick": 100}]},
+        "LOT": {"lot_size": 100, "odd_lot_min": 1, "odd_lot_max": 99, "allow_odd_lot": false},
+        "STATUS": {"allowed_statuses": ["ACTIVE", "FIRST_TRADING_DAY"], "blocked_statuses": []},
+        "SESSION": {
+          "timezone": "Asia/Ho_Chi_Minh",
+          "windows": [
+            {"state": "CONTINUOUS", "start": "09:00", "end": "11:30", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}},
+            {"state": "CONTINUOUS", "start": "13:00", "end": "14:30", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}},
+            {"state": "ATC", "start": "14:30", "end": "14:45", "allowed_order_types": [], "allowed_actions": {"PLACE": false, "AMEND": false, "CANCEL": false, "MATCH": false}},
+            {"state": "PLO", "start": "14:45", "end": "15:00", "allowed_order_types": [], "allowed_actions": {"PLACE": false, "AMEND": false, "CANCEL": false, "MATCH": false}}
+          ]
+        }
+      }
+    },
+    "UPCOM": {
+      "source_reference": "https://www.hnx.vn/vi-vn/hoi-dap.html",
+      "rules": {
+        "BAND": {"rates_by_status": {"ACTIVE": "0.15", "FIRST_TRADING_DAY": "0.40"}},
+        "TICK": {"bands": [{"lower": 0, "upper": null, "tick": 100}]},
+        "LOT": {"lot_size": 100, "odd_lot_min": 1, "odd_lot_max": 99, "allow_odd_lot": false},
+        "STATUS": {"allowed_statuses": ["ACTIVE", "FIRST_TRADING_DAY"], "blocked_statuses": []},
+        "SESSION": {
+          "timezone": "Asia/Ho_Chi_Minh",
+          "windows": [
+            {"state": "CONTINUOUS", "start": "09:00", "end": "11:30", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}},
+            {"state": "CONTINUOUS", "start": "13:00", "end": "15:00", "allowed_order_types": ["LIMIT"], "allowed_actions": {"PLACE": true, "AMEND": true, "CANCEL": true, "MATCH": true}}
+          ]
+        }
+      }
+    }
+  }
+}

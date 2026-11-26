@@ -1,0 +1,375 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import inspect, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from trading_simulator.config.settings import ConfigError
+from trading_simulator.data.database.connection import run_idempotent_transaction
+from trading_simulator.data.database.models import (
+    ConditionalOrderRecord,
+    CashBalance,
+    Order,
+    OrderEvent,
+    OrderReservation,
+    PortfolioPosition,
+    SimulationAccount,
+    SimulationOwner,
+    SimulationSession,
+)
+from trading_simulator.finance.policies.policy_manager import PolicyManager
+from trading_simulator.services.ledger_posting_service import LedgerPostingService
+
+
+@dataclass(frozen=True, slots=True)
+class SimulationSessionView:
+    simulation_session_id: UUID
+    owner_id: UUID
+    status: str
+    account_ids: tuple[UUID, ...]
+    initial_cash_vnd: int | None
+    profile_id: str | None
+    policy_version: str | None
+    created_at: datetime
+    archived_at: datetime | None
+
+
+class SimulationSessionService:
+    """Create isolated, resettable simulation accounts with an atomic session boundary."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        clock=lambda: datetime.now(UTC),
+    ) -> None:
+        self._session = session
+        self._clock = clock
+        self._policies = PolicyManager(session)
+        self._posting = LedgerPostingService(session, policy_manager=self._policies, clock=clock)
+
+    def reset(
+        self,
+        owner_id: UUID,
+        *,
+        idempotency_key: str,
+        profile_id: str = "DEFAULT",
+    ) -> SimulationSessionView:
+        if self._session.in_transaction():
+            raise ConfigError("Session reset requires a clean database session.")
+        if not idempotency_key.strip() or len(idempotency_key) > 128:
+            raise ValueError("Idempotency key must contain 1 to 128 characters.")
+        if idempotency_key.startswith("legacy:"):
+            raise ValueError("The legacy idempotency-key prefix is reserved.")
+
+        timestamp = self._clock()
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError("Session reset time must include a timezone.")
+
+        return run_idempotent_transaction(
+            self._session,
+            lambda _: self._reset_in_transaction(
+                owner_id,
+                idempotency_key=idempotency_key,
+                profile_id=profile_id,
+                timestamp=timestamp,
+            ),
+        )
+
+    def _reset_in_transaction(
+        self,
+        owner_id: UUID,
+        *,
+        idempotency_key: str,
+        profile_id: str,
+        timestamp: datetime,
+    ) -> SimulationSessionView:
+        self._lock_owner(owner_id)
+        replay = self._session.scalar(
+            select(SimulationSession).where(
+                SimulationSession.owner_id == owner_id,
+                SimulationSession.idempotency_key == idempotency_key,
+            )
+        )
+        if replay is not None:
+            return self._view(replay)
+        active = self._session.scalar(
+            select(SimulationSession)
+            .where(
+                SimulationSession.owner_id == owner_id,
+                SimulationSession.status == "ACTIVE",
+            )
+            .with_for_update()
+        )
+        if active is not None:
+            self._archive_open_orders(active.simulation_session_id, timestamp)
+            active.status = "ARCHIVED"
+            active.archived_at = timestamp
+            if inspect(self._session.connection()).has_table(
+                ConditionalOrderRecord.__tablename__
+            ):
+                self._session.execute(
+                    update(ConditionalOrderRecord)
+                    .where(
+                        ConditionalOrderRecord.simulation_session_id
+                        == active.simulation_session_id,
+                        ConditionalOrderRecord.status == "ACTIVE",
+                    )
+                    .values(
+                        status="CANCELLED",
+                        reason="SESSION_ARCHIVED",
+                        updated_at=timestamp,
+                    )
+                )
+
+        policy = self._policies.get_policy(
+            profile_id,
+            as_of=timestamp.astimezone(UTC).date(),
+        )
+        current = SimulationSession(
+            simulation_session_id=uuid4(),
+            owner_id=owner_id,
+            status="ACTIVE",
+            idempotency_key=idempotency_key,
+            initial_cash_vnd=policy.initial_cash_vnd,
+            profile_id=policy.profile_id,
+            policy_version=policy.policy_version,
+            created_at=timestamp,
+        )
+        self._session.add(current)
+        self._session.flush()
+        account_id = self._posting.open_account_in_transaction(
+            owner_id,
+            simulation_session_id=current.simulation_session_id,
+            account_type="CASH",
+            profile_id=profile_id,
+            opened_at=timestamp,
+        )
+        return self._view(current, account_ids=(account_id,))
+
+    def _archive_open_orders(self, simulation_session_id: UUID, archived_at: datetime) -> int:
+        """Cancel and release open-order holds in bounded pages; O(N) rows, O(B) memory."""
+        cursor: UUID | None = None
+        cancelled = 0
+        open_statuses = ("PENDING", "PARTIALLY_FILLED")
+        orphaned_reservation = self._session.scalar(
+            select(OrderReservation.order_id)
+            .join(Order, Order.order_id == OrderReservation.order_id)
+            .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+            .where(
+                SimulationAccount.simulation_session_id == simulation_session_id,
+                OrderReservation.status == "ACTIVE",
+                Order.status.not_in(open_statuses),
+            )
+            .limit(1)
+        )
+        if orphaned_reservation is not None:
+            raise ConfigError(
+                f"Terminal order {orphaned_reservation} has an active reservation; archive rolled back."
+            )
+        while True:
+            rows = self._session.execute(
+                select(Order, OrderReservation)
+                .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+                .outerjoin(OrderReservation, OrderReservation.order_id == Order.order_id)
+                .where(
+                    SimulationAccount.simulation_session_id == simulation_session_id,
+                    Order.status.in_(open_statuses),
+                    *([Order.order_id > cursor] if cursor is not None else []),
+                )
+                .order_by(Order.order_id)
+                .limit(512)
+            ).all()
+            if not rows:
+                break
+            cursor = rows[-1][0].order_id
+            cash_by_account: dict[UUID, tuple[int, int]] = {}
+            securities_by_position: dict[tuple[UUID, str], int] = {}
+            for order, reservation in rows:
+                outstanding = order.quantity - order.executed_quantity
+                if (
+                    reservation is None
+                    or reservation.status != "ACTIVE"
+                    or reservation.account_id != order.account_id
+                    or reservation.side != order.side
+                    or order.side not in {"BUY", "SELL"}
+                    or reservation.remaining_quantity != outstanding
+                    or (
+                        reservation.side == "SELL"
+                        and reservation.reserved_securities_quantity != outstanding
+                    )
+                    or (
+                        reservation.side == "BUY"
+                        and (
+                            reservation.reserved_securities_quantity != 0
+                            or reservation.reserve_price_vnd is None
+                            or reservation.reserved_cash_vnd + reservation.reserved_margin_vnd
+                            != reservation.reserve_price_vnd * outstanding
+                            + reservation.fee_reserved_vnd
+                        )
+                    )
+                    or (
+                        reservation.side == "SELL"
+                        and (
+                            reservation.reserved_cash_vnd != 0
+                            or reservation.reserved_margin_vnd != 0
+                        )
+                    )
+                ):
+                    raise ConfigError(
+                        f"Open order {order.order_id} has an inconsistent active reservation; archive rolled back."
+                    )
+                cash, margin = cash_by_account.get(order.account_id, (0, 0))
+                cash_by_account[order.account_id] = (
+                    cash + reservation.reserved_cash_vnd,
+                    margin + reservation.reserved_margin_vnd,
+                )
+                position_key = (order.account_id, order.symbol)
+                securities_by_position[position_key] = (
+                    securities_by_position.get(position_key, 0)
+                    + reservation.reserved_securities_quantity
+                )
+                reservation.remaining_quantity = 0
+                reservation.reserved_cash_vnd = 0
+                reservation.reserved_margin_vnd = 0
+                reservation.reserved_securities_quantity = 0
+                reservation.fee_reserved_vnd = 0
+                reservation.status = "RELEASED"
+                cancelled_quantity = order.quantity - order.executed_quantity
+                order.status = "CANCELED"
+                self._session.add(
+                    OrderEvent(
+                        order_id=order.order_id,
+                        idempotency_key=(
+                            f"session-archive:{simulation_session_id}:{order.order_id}"
+                        ),
+                        event_type="CANCELED",
+                        occurred_at=archived_at,
+                        payload={
+                            "reason": "SESSION_ARCHIVED",
+                            "cancelled_quantity": cancelled_quantity,
+                        },
+                    )
+                )
+                cancelled += 1
+
+            for account_id, (cash, margin) in cash_by_account.items():
+                updated = self._session.execute(
+                    update(CashBalance)
+                    .where(
+                        CashBalance.account_id == account_id,
+                        CashBalance.order_reserved_vnd >= cash,
+                        CashBalance.order_reserved_margin_vnd >= margin,
+                    )
+                    .values(
+                        order_reserved_vnd=CashBalance.order_reserved_vnd - cash,
+                        order_reserved_margin_vnd=(
+                            CashBalance.order_reserved_margin_vnd - margin
+                        ),
+                    )
+                )
+                if updated.rowcount != 1:
+                    raise ConfigError(
+                        f"Order cash reservation projection is inconsistent for account {account_id}."
+                    )
+            for (account_id, symbol), quantity in securities_by_position.items():
+                if quantity == 0:
+                    continue
+                updated = self._session.execute(
+                    update(PortfolioPosition)
+                    .where(
+                        PortfolioPosition.account_id == account_id,
+                        PortfolioPosition.symbol == symbol,
+                        PortfolioPosition.reserved_quantity >= quantity,
+                    )
+                    .values(
+                        reserved_quantity=PortfolioPosition.reserved_quantity - quantity
+                    )
+                )
+                if updated.rowcount != 1:
+                    raise ConfigError(
+                        f"Order securities reservation projection is inconsistent for {account_id}/{symbol}."
+                    )
+        return cancelled
+
+    def current(self, owner_id: UUID) -> SimulationSessionView | None:
+        current = self._session.scalar(
+            select(SimulationSession).where(
+                SimulationSession.owner_id == owner_id,
+                SimulationSession.status == "ACTIVE",
+            )
+        )
+        return self._view(current) if current is not None else None
+
+    def single_active(self) -> SimulationSessionView | None:
+        """Resolve an active session only when the local database has one unambiguous owner.
+
+        The bounded lookup is read-only. If more than one owner has an ACTIVE session,
+        callers must provide owner_id rather than guessing which account to display.
+        """
+        active = list(
+            self._session.scalars(
+                select(SimulationSession)
+                .where(SimulationSession.status == "ACTIVE")
+                .order_by(SimulationSession.created_at, SimulationSession.simulation_session_id)
+                .limit(2)
+            )
+        )
+        if len(active) > 1:
+            raise ConfigError("ACTIVE_SESSION_OWNER_CONTEXT_REQUIRED")
+        return self._view(active[0]) if active else None
+
+    def history(self, owner_id: UUID, *, limit: int = 100) -> list[SimulationSessionView]:
+        sessions = self._session.scalars(
+            select(SimulationSession)
+            .where(SimulationSession.owner_id == owner_id)
+            .order_by(SimulationSession.created_at.desc(), SimulationSession.simulation_session_id)
+            .limit(limit)
+        )
+        return [self._view(item) for item in sessions]
+
+    def _lock_owner(self, owner_id: UUID) -> None:
+        values = {"owner_id": owner_id}
+        statement = sqlite_insert(SimulationOwner).values(**values)
+        self._session.execute(
+            statement.on_conflict_do_nothing(index_elements=[SimulationOwner.owner_id])
+        )
+        owner = self._session.scalar(
+            select(SimulationOwner)
+            .where(SimulationOwner.owner_id == owner_id)
+            .with_for_update()
+        )
+        if owner is None:
+            raise ConfigError("Could not acquire the simulation-owner lock.")
+
+    def _view(
+        self,
+        session: SimulationSession,
+        *,
+        account_ids: tuple[UUID, ...] | None = None,
+    ) -> SimulationSessionView:
+        resolved_account_ids = account_ids
+        if resolved_account_ids is None:
+            resolved_account_ids = tuple(
+                self._session.scalars(
+                    select(SimulationAccount.account_id)
+                    .where(
+                        SimulationAccount.simulation_session_id
+                        == session.simulation_session_id
+                    )
+                    .order_by(SimulationAccount.created_at, SimulationAccount.account_id)
+                )
+            )
+        return SimulationSessionView(
+            simulation_session_id=session.simulation_session_id,
+            owner_id=session.owner_id,
+            status=session.status,
+            account_ids=resolved_account_ids,
+            initial_cash_vnd=session.initial_cash_vnd,
+            profile_id=session.profile_id,
+            policy_version=session.policy_version,
+            created_at=session.created_at,
+            archived_at=session.archived_at,
+        )

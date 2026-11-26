@@ -3,6 +3,11 @@ from pathlib import Path
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
+
+from trading_simulator.config.constants import MarketDataSource
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 class ConfigError(RuntimeError):
@@ -21,23 +26,30 @@ class Settings(BaseSettings):
     app_debug: bool = True
     app_host: str = "127.0.0.1"
     app_port: int = Field(default=8000, ge=1, le=65535)
-    ssi_base_url: str = ""
-    ssi_ws_url: str = ""
-    ssi_consumer_id: SecretStr = SecretStr("")
-    ssi_consumer_secret: SecretStr = SecretStr("")
-    ssi_private_key_path: SecretStr = SecretStr("")
-    ssi_credential_encryption_key: SecretStr = SecretStr("")
+    ssi_base_url: str = "https://api.ssi.com.vn"
+    ssi_ws_url: str = "wss://stream.ssi.com.vn/ws/v3"
     ssi_api_key: SecretStr = SecretStr("")
     ssi_api_secret: SecretStr = SecretStr("")
-    database_url: str = "sqlite:///./trading_simulator.db"
+    ssi_private_key: SecretStr = SecretStr("")
     log_level: str = "INFO"
     log_file: Path = Path("logs/trading_simulator.log")
     initial_cash: int = Field(default=1_000_000_000, ge=0)
     default_exchange: str = "HOSE"
     simulation_mode: bool = True
-    market_data_source: str = "FAKE"
-    historical_data_path: Path = Path("data_sample/historical")
+    market_data_source: str = "SSI"
+    auction_enabled: bool = False
+    settlement_poll_interval_seconds: int = Field(default=60, ge=1)
     redis_url: str | None = None
+
+    @property
+    def database_path(self) -> Path:
+        return PROJECT_ROOT / "data" / "trading_simulator.db"
+
+    @property
+    def database_url(self) -> str:
+        return URL.create("sqlite", database=str(self.database_path)).render_as_string(
+            hide_password=False
+        )
 
     @field_validator("default_exchange")
     @classmethod
@@ -48,7 +60,7 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_market_data_source(cls, value: str) -> str:
         normalized = value.strip().upper()
-        if normalized not in {"FAKE", "SSI"}:
+        if normalized not in {source.value for source in MarketDataSource}:
             raise ValueError("MARKET_DATA_SOURCE must be FAKE or SSI")
         return normalized
 

@@ -1,6 +1,8 @@
 services:
   api:
-    build: .
+    build:
+      context: .
+      target: runtime
     environment:
       APP_ENV: ${APP_ENV:-development}
       APP_DEBUG: ${APP_DEBUG:-true}
@@ -8,13 +10,12 @@ services:
       APP_PORT: 8000
       SSI_BASE_URL: ${SSI_BASE_URL:-}
       SSI_WS_URL: ${SSI_WS_URL:-}
-      SSI_API_KEY: ${SSI_API_KEY:-your_api_key_here}
-      SSI_API_SECRET: ${SSI_API_SECRET:-your_api_secret_here}
+      SSI_API_KEY: ${SSI_API_KEY:-}
+      SSI_API_SECRET: ${SSI_API_SECRET:-}
       SSI_CONSUMER_ID: ${SSI_CONSUMER_ID:-}
       SSI_CONSUMER_SECRET: ${SSI_CONSUMER_SECRET:-}
       SSI_PRIVATE_KEY_PATH: ${SSI_PRIVATE_KEY_PATH:-}
       SSI_CREDENTIAL_ENCRYPTION_KEY: ${SSI_CREDENTIAL_ENCRYPTION_KEY:-}
-      DATABASE_URL: postgresql+psycopg://trading:${POSTGRES_PASSWORD:-development-only}@postgres:5432/trading_simulator
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FILE: /app/logs/trading_simulator.log
       INITIAL_CASH: ${INITIAL_CASH:-1000000000}
@@ -26,40 +27,43 @@ services:
     ports:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     volumes:
+      - ./data:/app/data
       - ./logs:/app/logs
-      - ./data_sample:/app/data_sample:ro
-    command: ["sh", "-c", "alembic upgrade head && uvicorn trading_simulator.app.main:app --host 0.0.0.0 --port 8000"]
-
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: trading_simulator
-      POSTGRES_USER: trading
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-development-only}
-    ports:
-      - "127.0.0.1:5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U trading -d trading_simulator"]
-      interval: 5s
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 10s
       timeout: 3s
-      retries: 20
+      retries: 5
+      start_period: 15s
 
   redis:
     image: redis:7-alpine
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
 
-volumes:
-  postgres_data:
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    command: ["pytest"]
+
+  unit-test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    command: ["pytest", "tests/unit"]
+

@@ -1,0 +1,8 @@
+# Verified wheels for the SSI Market Data stack on Windows with Python 3.12.
+# SHA-256 values are published by PyPI for each pinned release.
+ssi-sdk==3.3.2 \
+    --hash=sha256:b1358f931c854e7a14def987ea30fb549669ab3f9dc69a82d053824c53182b99
+websockets==15.0.1 \
+    --hash=sha256:fcd5cf9e305d7b8338754470cf69cf81f420459dbae8a3b40cee57417f4614a7 \
+    --hash=sha256:c338ffa0520bdb12fbc527265235639fb76e7bc7faafbb93f6ba80d9c06578a9 \
+    --hash=sha256:f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f

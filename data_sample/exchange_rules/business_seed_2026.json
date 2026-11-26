@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "version": "VN-CALENDAR-6.3-REALTIME-20261125",
+  "reviewed_on": "2026-11-25",
+  "timezone": "Asia/Ho_Chi_Minh",
+  "seed_application": {
+    "mode": "GENERATE_ONLY_FROM_SETUP_DATE",
+    "timezone": "Asia/Ho_Chi_Minh",
+    "existing_versions": "PRESERVE",
+    "daily_history_files": "NOT_DISTRIBUTED",
+    "settlement_scope": "TRADE_DATE_THROUGH_T_PLUS_2_DUE_DATE"
+  },
+  "required_revision": "0027_market_event_receipts",
+  "rules_file": "equity_6_3.json",
+  "rules_count": 15,
+  "rules_effective_from": "2026-11-25",
+  "calendars": [
+    {
+      "calendar_type": "TRADING",
+      "exchange": "HOSE",
+      "version": "CAL26R3",
+      "effective_from": "2026-11-25",
+      "effective_to": "2026-12-31",
+      "open_weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "closing_time": "15:00:00",
+      "source_reference": "https://staticfile.hsx.vn/Uploads/UploadDocuments/2428610/20251209%20-%20HOSE%20-%20Notice%20of%20trading%20holiday%20schedule%20for%202026%20-%20PV.pdf; data_sample/exchange_rules/business_seed_2026.json#sources",
+      "source_ids": [
+        "VNX_LISTED_2026",
+        "HOSE_ANNUAL"
+      ],
+      "standard_basis": {
+        "OPEN": "OFFICIAL_WEEKLY_SCHEDULE",
+        "CLOSED": "WEEKLY_CLOSURE"
+      },
+      "exceptions": {}
+    },
+    {
+      "calendar_type": "TRADING",
+      "exchange": "HNX",
+      "version": "CAL26R3",
+      "effective_from": "2026-11-25",
+      "effective_to": "2026-12-31",
+      "open_weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "closing_time": "15:00:00",
+      "source_reference": "https://www.gov.hnx.vn/vi-vn/chi-tiet-lich-nghi-gd-60021971.html?_page=1; data_sample/exchange_rules/business_seed_2026.json#sources",
+      "source_ids": [
+        "VNX_LISTED_2026",
+        "HNX_ANNUAL"
+      ],
+      "standard_basis": {
+        "OPEN": "OFFICIAL_WEEKLY_SCHEDULE",
+        "CLOSED": "WEEKLY_CLOSURE"
+      },
+      "exceptions": {}
+    },
+    {
+      "calendar_type": "TRADING",
+      "exchange": "UPCOM",
+      "version": "CAL26R3",
+      "effective_from": "2026-11-25",
+      "effective_to": "2026-12-31",
+      "open_weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "closing_time": "15:00:00",
+      "source_reference": "https://www.gov.hnx.vn/vi-vn/chi-tiet-lich-nghi-gd-60021971.html?_page=1; data_sample/exchange_rules/business_seed_2026.json#sources",
+      "source_ids": [
+        "VNX_UPCOM_2026",
+        "HNX_ANNUAL"
+      ],
+      "standard_basis": {
+        "OPEN": "OFFICIAL_WEEKLY_SCHEDULE",
+        "CLOSED": "WEEKLY_CLOSURE"
+      },
+      "exceptions": {}
+    },
+    {
+      "calendar_type": "SETTLEMENT",
+      "exchange": "VSDC",
+      "version": "CAL26R3",
+      "effective_from": "2026-11-25",
+      "effective_to": "2026-12-31",
+      "open_weekdays": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "closing_time": "",
+      "source_reference": "USER_APPROVED_2026-11-25; https://vsdc.vn/vi/ad1/202680; data_sample/exchange_rules/business_seed_2026.json#sources",
+      "source_ids": [
+        "USER_APPROVED_2026"
+      ],
+      "standard_basis": {
+        "OPEN": "USER_APPROVED_STANDARD_WEEKDAY",
+        "CLOSED": "USER_APPROVED_STANDARD_WEEKEND"
+      },
+      "exceptions": {
+        "2026-11-25": {
+          "status": "OPEN",
+          "basis": "OFFICIAL_VSDC_NOTICE",
+          "source_ids": [
+            "VSDC_CULTURE"
+          ]
+        },
+        "2026-11-26": {
+          "status": "OPEN",
+          "basis": "OFFICIAL_VSDC_NOTICE",
+          "source_ids": [
+            "VSDC_CULTURE"
+          ]
+        }
+      },
+      "config_key": "settlement_calendar:VSDC:STANDARD",
+      "priority": "Existing declared official VSDC dates override the standard calendar."
+    }
+  ],
+  "sources": {
+    "VNX_LISTED_WEEK": {
+      "url": "https://stream.vnx.vn/VNX/Legal/2025042514234245522-QD-HDTV.pdf",
+      "document": "12/QD-HDTV, 18/04/2025, Phu luc III",
+      "basis": "Giao dich thu Hai den thu Sau; tru ngay nghi theo phap luat lao dong."
+    },
+    "HNX_UPCOM_WEEK": {
+      "url": "https://owa.hnx.vn/ftp/PORTALNEW/LEGALS/20200122/QD634_Quy%20che%20To%20chuc%20va%20quan%20ly%20TTGDCK%20chua%20niem%20yet_2019%2009%2024.pdf",
+      "document": "634/QD-SGDHN, 24/09/2019, Dieu 10",
+      "basis": "Quy tac tuan giao dich UPCoM; doi chieu quy che VNX 23/QD-HDTV nam 2026."
+    },
+    "VNX_UPCOM_2026": {
+      "url": "https://vnx.vn/vi/van-ban-phap-ly/6",
+      "document": "23/QD-HDTV, 18/03/2026, Dieu 12",
+      "basis": "Giao dich thu Hai den thu Sau, tru ngay nghi theo phap luat lao dong."
+    },
+    "VNX_LISTED_2026": {
+      "url": "https://stream.vnx.vn/VNX//Legal/20260318161451415VNX.-PL-Quy-che-niem-yet_QD22.pdf",
+      "document": "22/QD-HDTV, 16/03/2026, Dieu 15",
+      "basis": "Quy che niem yet va giao dich chung khoan niem yet nam 2026."
+    },
+    "HOSE_ANNUAL": {
+      "url": "https://staticfile.hsx.vn/Uploads/UploadDocuments/2428610/20251209%20-%20HOSE%20-%20Notice%20of%20trading%20holiday%20schedule%20for%202026%20-%20PV.pdf",
+      "document": "Lich nghi giao dich nam 2026, HOSE",
+      "basis": "Tet, Gio To, 30/4-1/5, Quoc khanh; khong giao dich ngay lam bu."
+    },
+    "HOSE_NEW_YEAR": {
+      "url": "https://staticfile.hsx.vn/Uploads/UploadDocuments/2426350/20251225_Thong%20bao%20%20ve%20%20viec%20cap%20nhat%20lich%20nghi%20giao%20dich%20Tet%20Duong%20lich%202026%20toan%20thi%20truong.pdf",
+      "document": "2410/TB-SGDHCM, 25/12/2025",
+      "basis": "Nghi 01-02/01/2026; khong giao dich ngay lam bu 10/01/2026."
+    },
+    "HNX_ANNUAL": {
+      "url": "https://www.gov.hnx.vn/vi-vn/chi-tiet-lich-nghi-gd-60021971.html?_page=1",
+      "document": "5305/TB-SGDHN, 03/12/2025",
+      "basis": "Lich nghi giao dich HNX/UPCoM nam 2026; ngay lam bu 22/08 khong giao dich."
+    },
+    "HNX_NEW_YEAR": {
+      "url": "https://www.gov.hnx.vn/vi-vn/chi-tiet-lich-nghi-gd-60022084.html?_page=1",
+      "document": "5680/TB-SGDHN, 25/12/2025",
+      "basis": "Nghi 01-02/01/2026; khong giao dich 10/01/2026."
+    },
+    "HNX_CULTURE": {
+      "url": "https://knowledge.hnx.vn/vi-vn/chi-tiet-lich-nghi-gd-60023839.html?_page=1",
+      "document": "4892/TB-SGDHN, 10/11/2026",
+      "basis": "Nghi 24/11/2026; giao dich lai 25/11/2026."
+    },
+    "CULTURE_HOLIDAY": {
+      "url": "https://baochinhphu.vn/ngay-van-hoa-viet-nam-24-11-nguoi-lao-dong-duoc-nghi-lam-huong-nguyen-luong-102260424093821937.htm",
+      "document": "Nghi quyet 28/2026/QH16, 24/04/2026",
+      "effective_from": "2026-07-01",
+      "basis": "Ngay 24/11 la ngay nghi theo phap luat; ket hop quy tac nghi le cua so, khong dung de suy dien Market Status."
+    },
+    "VSDC_ANNUAL": {
+      "url": "https://vsdc.vn/vi/ad/189388",
+      "document": "4228/TB-VSDC, 20/11/2025",
+      "basis": "Lich nghi thanh toan nam 2026; ngay lam bu 22/08 khong bu tru/thanh toan giao dich."
+    },
+    "VSDC_NEW_YEAR": {
+      "url": "https://vsdc.vn/vi/ad/190545",
+      "document": "4690/TB-VSDC, 25/12/2025",
+      "basis": "Nghi 01-02/01; khong thanh toan 10/01 va 22/08; ngay thanh toan 05-06/01/2026."
+    },
+    "VSDC_TET": {
+      "url": "https://vsdc.vn/vi/ad/191685",
+      "published_at": "2026-02-06",
+      "basis": "Nghi 16-20/02; ngay thanh toan 23-24/02/2026."
+    },
+    "VSDC_APRIL": {
+      "url": "https://vsdc.vn/vi/ad/194660",
+      "published_at": "2026-04-16",
+      "basis": "Nghi 27/04, 30/04-01/05; ngay thanh toan 28-29/04 va 04-05/05/2026."
+    },
+    "VSDC_UPDATE": {
+      "url": "https://vsdc.vn/vi/ad/198399",
+      "published_at": "2026-07-21",
+      "basis": "Them ngay nghi thanh toan 24/11; ngay lam bu 22/08 khong thanh toan giao dich."
+    },
+    "VSDC_NATIONAL": {
+      "url": "https://vsdc.vn/vi/ad/198931",
+      "published_at": "2026-08-06",
+      "basis": "Nghi 31/08-02/09; ngay thanh toan 03-04/09/2026."
+    },
+    "VSDC_CULTURE": {
+      "url": "https://vsdc.vn/vi/ad1/202680",
+      "published_at": "2026-11-13",
+      "basis": "Nghi 24/11; ngay thanh toan 25-26/11/2026."
+    },
+    "USER_APPROVED_2026": {
+      "document": "User-approved settlement-calendar decision, 25/11/2026",
+      "basis": "Expected stock settlement dates: Monday–Friday OPEN, weekends and listed holidays CLOSED; confirmed VSDC exceptions take precedence.",
+      "effective_from": "2026-01-01",
+      "effective_to": "2026-12-31",
+      "authority": "SIMULATION_POLICY"
+    }
+  },
+  "limitations": [
+    "Packaged calendar coverage starts on 25/11/2026. Setup generates rows only from the local Vietnam setup date. No daily historical CSV is distributed.",
+    "Existing SQLite calendar versions and settlement obligations are preserved.",
+    "Official VSDC exceptions declared in existing versions override standard dates. T+2 is a due date, not settlement completion.",
+    "Settlement completion time is not seeded.",
+    "2027 requires its own verified calendar seed before a T+2 due date crosses 31/12/2026."
+  ]
+}

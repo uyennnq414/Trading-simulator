@@ -9,20 +9,22 @@ description = "Vietnamese equity trading simulator foundation"
 requires-python = ">=3.12"
 dependencies = [
   "alembic>=1.16,<2",
-  "cryptography>=43,<47",
   "fastapi>=0.115,<1",
   "httpx>=0.27,<1",
+  "python-dotenv>=1,<2",
   "pydantic>=2.8,<3",
   "pydantic-settings>=2.4,<3",
-  "psycopg[binary]>=3.2,<4",
   "redis>=5,<7",
+  "ssi-sdk==3.3.2",
   "sqlalchemy>=2.0.35,<3",
+  "tzdata>=2024.1",
   "uvicorn[standard]>=0.30,<1",
-  "websockets>=13,<16",
+  "websockets==15.0.1",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3,<9", "pytest-asyncio>=0.24,<2", "ruff>=0.7,<1"]
+frontend = ["streamlit>=1.40,<2", "plotly>=5.24,<7", "pandas>=2.2,<4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -32,6 +34,7 @@ namespaces = true
 pythonpath = ["src", "tests"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+addopts = "--import-mode=importlib"
 
 [tool.ruff]
 line-length = 100

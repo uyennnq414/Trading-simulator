@@ -7,6 +7,11 @@ class Exchange(StrEnum):
     UPCOM = "UPCOM"
 
 
+class MarketDataSource(StrEnum):
+    SSI = "SSI"
+    FAKE = "FAKE"
+
+
 class OrderSide(StrEnum):
     BUY = "BUY"
     SELL = "SELL"
