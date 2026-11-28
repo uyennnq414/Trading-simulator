@@ -27,7 +27,6 @@ from trading_simulator.app.frontend_common import (
     vi_timestamp,
 )
 
-BUSINESS_DAYS = tuple(date(2026, 11, day) for day in (4, 6, 9, 11, 13, 17))
 BOARDS = ("VN30", "HOSE", "HNX", "UPCOM")
 BOARD_LABELS = {"VN30": "VN30", "HOSE": "HOSE", "HNX": "HNX", "UPCOM": "UPCoM"}
 UP, DOWN, REF, CEIL, FLOOR, MUTED = "#13A36A", "#E5484D", "#C98A00", "#B43BC8", "#0B8FCF", "#6B7C85"
@@ -41,7 +40,7 @@ REASONS = {
     "HISTORICAL_REFERENCE_FLOOR_CEILING_REQUIRED": "Chưa có giá tham chiếu/trần/sàn đúng ngày cho mã này nên chưa thể đặt lệnh.",
     "HISTORICAL_SECURITY_STATUS_NOT_CONFIRMED": "Trạng thái giao dịch của mã đang bị hạn chế hoặc chưa giải nghĩa được.",
     "HISTORICAL_CONFLICTING_SECURITY_STATUS": "Dữ liệu trạng thái mã mâu thuẫn tại mốc này nên mã tạm khóa.",
-    "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE": "Chưa nạp bộ quy tắc sàn cho ngày mô phỏng.",
+    "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE": "Ngày mô phỏng chưa có bộ quy tắc sàn/lịch giao dịch có nguồn nên chỉ xem dữ liệu, không đặt lệnh.",
     "READ_ONLY_STARTUP": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
     "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
     "SSI_STREAM_NOT_CONNECTED": "Chưa kết nối luồng dữ liệu SSI.",
@@ -338,8 +337,8 @@ def order_eligibility(client: BackendClient, symbol: str) -> dict[str, Any]:
     if historical and symbol not in members:
         return {"allowed": False, "reason": "Mã ngoài danh mục mô phỏng VN30: chỉ xem thông tin và biểu đồ, không hỗ trợ đặt lệnh.",
                 "hint": None, "session": (session_id, account_id)}
-    if historical and trading_day not in BUSINESS_DAYS:
-        return {"allowed": False, "reason": "Chỉ hỗ trợ đặt lệnh trong các ngày 04, 06, 09, 11, 13 và 17/11/2026.",
+    if historical and trading_day is None:
+        return {"allowed": False, "reason": "Chưa xác định được ngày mô phỏng; chờ kết nối backend rồi thử lại.",
                 "hint": None, "session": (session_id, account_id)}
     if not verified or not account_id:
         return {"allowed": False, "reason": "Chưa có phiên và tài khoản mô phỏng đang hoạt động. Mở phiên mới ở thanh điều khiển phía trên bảng giá.",

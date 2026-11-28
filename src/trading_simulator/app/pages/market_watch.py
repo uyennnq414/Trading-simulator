@@ -27,7 +27,7 @@ from trading_simulator.app.frontend_common import (
     vi_timestamp,
 )
 from trading_simulator.app.pages import price_board
-from trading_simulator.app.runtime_switch import HISTORICAL_DAYS, LOG_FILE, schedule_restart, start_arguments
+from trading_simulator.app.runtime_switch import LOG_FILE, historical_days, schedule_restart, start_arguments
 
 
 _INDEXES = (
@@ -47,45 +47,9 @@ def render() -> None:
     if source == "SQLITE_HISTORICAL":
         _render_historical_market(client)
         return
+    st.warning("Trading Simulator chỉ hỗ trợ Historical Replay. Giao dịch realtime đã tắt; SSI/NEO chỉ dùng cho bộ "
+               "thu thập dữ liệu. Chọn một ngày lịch sử bên dưới để mở phiên mô phỏng.")
     _render_source_controls(client, historical=False)
-    index_slots = _render_indexes(client)
-    if source in {"SSI", "SSI_REALTIME"}:
-        price_board.render_board(client, historical=False)
-        _render_orders()
-    if source in {"SSI", "SSI_REALTIME"}:
-        left, right = st.columns([3, 2], gap="medium")
-        with left:
-            with st.container(border=True):
-                _render_ssi_local_quotes(client)
-            with st.expander("Tìm kiếm và lọc Security Catalog", expanded=False):
-                _render_ssi_catalog(client)
-        with right:
-            with st.container(border=True):
-                _render_latest_quote_lookup(client)
-                _render_ssi_ohlc(client, selected_symbol=st.session_state.get("ssi_latest_quote_loaded_symbol"))
-        with st.expander("Market Session và trạng thái mã", expanded=False):
-            _render_market_sessions(client)
-        with st.expander("Danh sách chỉ số", expanded=False):
-            if st.button("Làm mới danh sách chỉ số", key="market_index_list_load") or "market_index_list_result" not in st.session_state:
-                st.session_state["market_index_list_result"] = client.get("/market/ssi/index-list")
-            index_list = st.session_state.get("market_index_list_result")
-            if isinstance(index_list, ApiResponse) and index_list.ok and isinstance(index_list.data, dict):
-                st.dataframe(pd.DataFrame([
-                    {"Mã": row.get("index"), "Tên chỉ số": row.get("index_name"), "Sàn": row.get("board")}
-                    for row in index_list.data.get("items", []) if isinstance(row, dict)
-                ]), hide_index=True, use_container_width=True)
-            else:
-                st.caption("Chọn tải để xem danh sách chỉ số.")
-        _render_ssi_securities_summary(client)
-        render_exchange_rules(client, key="market_rules", symbol=st.session_state.get("ssi_latest_quote_loaded_symbol") or "")
-    else:
-        _render_market_sessions(client)
-        _render_quote_search(client)
-        _render_security_catalog(client)
-        _render_price_history(client)
-    _sync_current_indexes(client, index_slots)
-    if source not in {"SSI", "SSI_REALTIME"}:
-        _render_orders()
 
 
 def _render_orders() -> None:
@@ -102,32 +66,41 @@ _FLAGS = {"ATO": "Phiên mở cửa (ATO)", "LO": "Khớp lệnh liên tục", "
 
 
 def _render_source_controls(client: BackendClient, *, historical: bool, session_data: dict | None = None) -> None:
-    """Đổi ngày mô phỏng / nguồn dữ liệu ngay trên giao diện (ứng dụng tự khởi động lại)."""
+    """Đổi ngày mô phỏng ngay trên giao diện (ứng dụng tự khởi động lại). Chỉ Historical Replay."""
     session_data = session_data or {}
     current_day = None
     try:
         current_day = date.fromisoformat(str(session_data.get("trading_date")))
     except ValueError:
         pass
-    with st.popover("Đổi ngày / nguồn dữ liệu", icon=":material/event_repeat:", use_container_width=True):
+    with st.popover("Đổi ngày mô phỏng", icon=":material/event_repeat:", use_container_width=True):
         st.markdown("**Mở phiên mô phỏng mới**")
-        source = st.radio(
-            "Nguồn dữ liệu", ["SQLITE_HISTORICAL", "SSI_REALTIME"], horizontal=True, key="switch_source",
-            index=0 if historical else 1,
-            format_func=lambda value: {"SQLITE_HISTORICAL": "SQLite lịch sử", "SSI_REALTIME": "SSI Realtime"}[value],
-        )
+        source = "SQLITE_HISTORICAL"
+        days = []
+        for value in session_data.get("days") or ():
+            try:
+                days.append(date.fromisoformat(str(value)))
+            except ValueError:
+                continue
+        if not days:
+            try:
+                days = list(historical_days())
+            except (OSError, ValueError):
+                days = []
+        days = sorted(set(days))
         day = None
-        if source == "SQLITE_HISTORICAL":
-            days = list(HISTORICAL_DAYS)
+        if days:
             day = st.selectbox(
                 "Ngày mô phỏng", days, index=days.index(current_day) if current_day in days else len(days) - 1,
                 format_func=lambda value: value.strftime("%d/%m/%Y"), key="switch_day",
             )
+            st.caption("Danh sách gồm 6 ngày demo và các ngày đã thu thập, kiểm tra đạt và công bố tự động "
+                       "(collect.py). Ngày thiếu quy tắc/lịch có nguồn chỉ xem, không đặt lệnh.")
         else:
-            st.caption("SSI Realtime cần khai báo SSI_API_KEY và SSI_API_SECRET trong file .env.")
+            st.caption("Chưa tìm thấy dữ liệu lịch sử trong data/market_data. Chạy python setup.py để cài 6 ngày demo.")
         st.caption("Phiên mới có 1.000.000.000 VND ảo. Lệnh đang chờ của phiên cũ sẽ bị hủy, lịch sử và nghĩa vụ đã phát sinh được giữ nguyên. "
                    "Ứng dụng khởi động lại khoảng 10–20 giây rồi tự kết nối lại.")
-        if st.button("Mở phiên mới", type="primary", use_container_width=True, key="switch_apply"):
+        if st.button("Mở phiên mới", type="primary", use_container_width=True, key="switch_apply", disabled=day is None):
             try:
                 schedule_restart(start_arguments(source, day=day, new_session=True))
             except (RuntimeError, ValueError, OSError) as exc:
@@ -222,7 +195,7 @@ def _render_historical_market(client: BackendClient) -> None:
             symbol = st.text_input("Mã", value=selected, key="historical_summary_symbol").strip().upper()
             if day is not None and symbol:
                 summary = client.get("/market/ssi/securities-summary", params={
-                    "symbol": symbol, "period_start": "2026-10-04",
+                    "symbol": symbol, "period_start": (day - timedelta(days=45)).isoformat(),
                     "period_end": day.isoformat(), "page_index": 1, "page_size": 50,
                 })
                 rows = summary.data.get("data", []) if summary.ok and isinstance(summary.data, dict) else []

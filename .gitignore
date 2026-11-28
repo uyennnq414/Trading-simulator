@@ -56,3 +56,6 @@ tests/
 /.refresh_token
 /data/market_data/
 /TRADING SIMULATOR.zip
+# Bộ thu thập: dữ liệu mới thu, log, báo cáo không đưa lên Git (data/ và logs/ đã bị bỏ qua)
+/data/collector/
+*.partial

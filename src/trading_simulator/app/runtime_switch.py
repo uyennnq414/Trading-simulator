@@ -1,4 +1,4 @@
-"""Restart the local app with another historical day or data source from the UI.
+"""Restart the local app with another historical day from the UI (Historical Replay is the only mode).
 
 The FastAPI lifespan configures the market source, the historical clock and the
 simulation session at startup. Rather than re-wiring those objects inside a
@@ -22,20 +22,23 @@ from datetime import date, datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-HISTORICAL_DAYS = tuple(date(2026, 11, day) for day in (4, 6, 9, 11, 13, 17))
 LOG_FILE = PROJECT_ROOT / ".local" / "runtime-switch.log"
+
+
+def historical_days() -> tuple[date, ...]:
+    """Days in the Historical store: the six packaged demo days plus days published by collect.py."""
+    from trading_simulator.data.ingestion.historical_data_loader import HistoricalDataLoader
+
+    return HistoricalDataLoader().available_days()
 
 
 def start_arguments(source: str, *, day: date | None = None, new_session: bool = True) -> list[str]:
     """Build ``start.py`` arguments; ``new_session`` opens a fresh 1 tỷ VND session."""
-    if source == "SQLITE_HISTORICAL":
-        if day not in HISTORICAL_DAYS:
-            raise ValueError("Ngày mô phỏng phải là một trong sáu ngày hỗ trợ.")
-        args = ["--source", "SQLITE_HISTORICAL", "--historical-at", f"{day.isoformat()}T09:00:00+07:00"]
-    elif source == "SSI_REALTIME":
-        args = ["--source", "SSI_REALTIME"]
-    else:
-        raise ValueError("Nguồn dữ liệu không hợp lệ.")
+    if source != "SQLITE_HISTORICAL":
+        raise ValueError("Chỉ hỗ trợ Historical Replay (SQLite lịch sử); giao dịch realtime đã tắt.")
+    if day not in historical_days():
+        raise ValueError("Ngày mô phỏng không có trong kho dữ liệu Historical.")
+    args = ["--source", "SQLITE_HISTORICAL", "--historical-at", f"{day.isoformat()}T09:00:00+07:00"]
     return [*args, "--confirm-switch"] if new_session else args
 
 

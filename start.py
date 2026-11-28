@@ -94,8 +94,8 @@ def terminate_new_process(entry: dict | None) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--read-only-startup", action="store_true", help="Khởi động API ở chế độ chỉ xem, tắt scheduler ghi nghiệp vụ.")
-    parser.add_argument("--initialize-ssi-session", action="store_true", help="Mở tài khoản SSI CASH mô phỏng lần đầu nếu chưa có phiên hợp lệ.")
-    parser.add_argument("--source", choices=("SSI_REALTIME", "SQLITE_HISTORICAL"))
+    # Historical Replay là chế độ giao dịch duy nhất; SSI/NEO chỉ dùng cho bộ thu thập (collect.py).
+    parser.add_argument("--source", choices=("SQLITE_HISTORICAL",), default="SQLITE_HISTORICAL")
     parser.add_argument("--historical-at", help="Mốc lịch sử ISO 8601 có múi giờ, ví dụ 2026-11-13T10:00:00+07:00.")
     parser.add_argument("--confirm-switch", action="store_true", help="Xác nhận lưu trữ phiên hiện tại và mở phiên CASH mới.")
     args = parser.parse_args()
@@ -111,8 +111,6 @@ def main() -> int:
                 raise ValueError
         except ValueError:
             parser.error("--historical-at phải là thời gian ISO 8601 có múi giờ.")
-    if args.source == "SQLITE_HISTORICAL" and args.initialize_ssi_session:
-        parser.error("Chế độ lịch sử không khởi tạo phiên SSI.")
 
     if not VENV_PYTHON.is_file():
         raise RuntimeError("Chưa có .venv. Chạy python setup.py trước.")
@@ -120,7 +118,7 @@ def main() -> int:
     if version is None or version[:2] != (3, 12) or version < (3, 12, 10):
         raise RuntimeError(".venv cần Python 3.12.10 trở lên trong nhánh 3.12. Chạy python setup.py để sửa môi trường.")
     if not (ROOT / ".env").is_file():
-        raise RuntimeError("Thiếu .env. Chạy python setup.py và điền cấu hình SSI trên máy này.")
+        raise RuntimeError("Thiếu .env. Chạy python setup.py (bản demo không cần khóa API).")
     if not DATABASE.is_file():
         raise RuntimeError("Thiếu database SQLite. Với clone mới, chạy python setup.py --initialize-database.")
 
@@ -143,8 +141,7 @@ def main() -> int:
     env.setdefault("PYTHONFAULTHANDLER", "1")
     source_path = str(ROOT / "src")
     env["PYTHONPATH"] = source_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    if args.source:
-        env["MARKET_DATA_SOURCE"] = args.source
+    env["MARKET_DATA_SOURCE"] = args.source  # luôn SQLITE_HISTORICAL, kể cả khi .env cũ còn SSI_REALTIME
     if args.historical_at:
         env["HISTORICAL_AS_OF"] = args.historical_at
     if args.read_only_startup:
@@ -154,8 +151,6 @@ def main() -> int:
 
         env["TRADING_SIMULATOR_CONFIRM_SWITCH"] = uuid4().hex
     read_only = env.get("TRADING_SIMULATOR_READ_ONLY_STARTUP", "").strip().casefold() in {"1", "true", "yes"}
-    if args.initialize_ssi_session:
-        env["TRADING_SIMULATOR_INITIALIZE_SSI_SESSION"] = "1"
 
     backend_args = [
         str(VENV_PYTHON), "-m", "uvicorn", "trading_simulator.app.main:app",

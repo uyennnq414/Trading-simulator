@@ -1,6 +1,7 @@
 import csv
 import io
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -82,8 +83,75 @@ class SettlementCalendar:
         return result
 
 
+CONFIG_CALENDAR_EXCHANGE = "HOSE"
+CONFIG_CALENDAR_SOURCE = "ORDERTEMPO_CONFIG: data/collector/config/ngay_nghi.json + luat_hose.json"
+
+
+@lru_cache(maxsize=1)
+def _config_days() -> tuple[str, date, date, date, frozenset[date], frozenset[date]]:
+    """HOSE/VSDC days from the shared OrderTempo configuration (cau_hinh.py, config/ngay_nghi.json).
+
+    Returns (version, effective_from, coverage_from, coverage_to, open_days, closed_days). Open days are
+    weekdays not listed as holidays inside the declared complete years; outside that coverage nothing is
+    known, so callers get NEEDS_CALENDAR. Loaded once per process: restart to apply edited JSON.
+    """
+    from trading_simulator.data.collector import cau_hinh as CH
+
+    try:
+        effective_from = CH.hieu_luc_luat()
+        coverage = CH.pham_vi_lich()
+        version = f"OT-HOSE-{CH.ma_bam_lich()}"
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ConfigError(f"NEEDS_CALENDAR: shared HOSE calendar configuration unreadable ({type(exc).__name__}).") from exc
+    if coverage is None:
+        return version, effective_from, effective_from, effective_from - timedelta(days=1), frozenset(), frozenset()
+    start, end = coverage
+    open_days, closed_days = set(), set()
+    day = start
+    while day <= end:
+        (open_days if CH.la_ngay_giao_dich(day) else closed_days).add(day)
+        day += timedelta(days=1)
+    return version, effective_from, start, end, frozenset(open_days), frozenset(closed_days)
+
+
+def _config_close() -> time:
+    from trading_simulator.data.collector.thu_thap.schedule import MARKET_CLOSE
+
+    return MARKET_CLOSE
+
+
+def config_trading_calendar(as_of: date) -> TradingCalendar | None:
+    """HOSE trading calendar from the shared configuration (the only HOSE calendar source)."""
+    version, effective_from, start, end, open_days, closed_days = _config_days()
+    if as_of < effective_from:
+        return None
+    close = _config_close()
+    return TradingCalendar(
+        exchange=CONFIG_CALENDAR_EXCHANGE, version=version, effective_from=effective_from, effective_to=None,
+        coverage_from=start, coverage_to=end, holidays=closed_days, make_up_days=frozenset(),
+        trading_days=open_days, source_reference=CONFIG_CALENDAR_SOURCE,
+        closing_times=MappingProxyType({day: close for day in open_days}),
+    )
+
+
+def config_settlement_calendar(as_of: date) -> SettlementCalendar | None:
+    """VSDC settlement days from the same shared calendar (T+n counts HOSE trading days, as in OrderTempo)."""
+    version, effective_from, start, end, open_days, closed_days = _config_days()
+    if as_of < effective_from:
+        return None
+    return SettlementCalendar(
+        version=version, effective_from=effective_from, effective_to=None, coverage_from=start, coverage_to=end,
+        holidays=frozenset(), make_up_days=frozenset(), non_settlement_days=closed_days,
+        settlement_days=open_days, source_reference=CONFIG_CALENDAR_SOURCE,
+    )
+
+
 class ExchangeTradingCalendarManager:
-    """Manage separate, effective-dated trading calendars for each exchange."""
+    """Manage separate, effective-dated trading calendars for each exchange.
+
+    HOSE is read from the shared OrderTempo configuration (``config_trading_calendar``); database versions
+    for HOSE are kept but no longer consulted. HNX/UPCoM keep their database versions (display only).
+    """
 
     CONFIG_KEY_PREFIX = "exchange_trading_calendar:"
 
@@ -91,6 +159,8 @@ class ExchangeTradingCalendarManager:
         self._session = session
 
     def active_calendar(self, exchange: str, *, as_of: date) -> TradingCalendar | None:
+        if exchange.strip().upper() == CONFIG_CALENDAR_EXCHANGE:
+            return config_trading_calendar(as_of)
         key = self.CONFIG_KEY_PREFIX + exchange.strip().upper()
         row = _active_config(self._session, key, as_of)
         if row is None:
@@ -189,6 +259,10 @@ class SettlementCalendarManager:
         self._config_key = config_key
 
     def active_calendar(self, *, as_of: date) -> SettlementCalendar | None:
+        if self._config_key in (self.CONFIG_KEY, self.STANDARD_CONFIG_KEY):
+            # One calendar source for trading and settlement: the shared configuration. Database VSDC
+            # versions are kept for audit only.
+            return config_settlement_calendar(as_of)
         baseline = _active_config(self._session, self.STANDARD_CONFIG_KEY, as_of)
         if self._config_key != self.CONFIG_KEY:
             return _settlement_from_row(baseline) if baseline is not None else None
@@ -598,7 +672,8 @@ class CalendarService:
         if end < start:
             raise ValueError("Calendar date range is inverted.")
         exchanges = ("HOSE", "HNX", "UPCOM")
-        keys = [ExchangeTradingCalendarManager.CONFIG_KEY_PREFIX + code for code in exchanges]
+        keys = [ExchangeTradingCalendarManager.CONFIG_KEY_PREFIX + code for code in exchanges
+                if code != CONFIG_CALENDAR_EXCHANGE]
         rows = list(
             self._trading._session.scalars(
                 select(SystemConfig).where(
@@ -629,6 +704,13 @@ class CalendarService:
             day = start + timedelta(days=day_offset)
             open_on_any_exchange = False
             for exchange in exchanges:
+                if exchange == CONFIG_CALENDAR_EXCHANGE:
+                    shared = config_trading_calendar(day)
+                    state = shared.is_trading_day(day) if shared is not None else None
+                    if state is None:
+                        raise ConfigError(f"NEEDS_CALENDAR: {exchange} on {day}.")
+                    open_on_any_exchange = open_on_any_exchange or state
+                    continue
                 active = [
                     config for config in prepared[exchange]
                     if config[0].effective_from <= day

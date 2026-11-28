@@ -24,8 +24,12 @@ HISTORICAL_LIQUIDITY_POLICY = "VISIBLE_DEPTH_SNAPSHOT_AND_TRADE_THROUGH"
 HISTORICAL_QUOTE_UNIT_BASIS = "USER_CONFIRMED_CONVENTION"
 INDEX_CODES = ("VNINDEX", "VN30")
 BATCH_SIZE = 512
+# Six packaged demo days (data/market_data/*.sqlite). Kept for reference and reporting only: playback, display and
+# matching no longer gate on this list. Further days are discovered from the published provider directories below.
 DEMO_DAYS = tuple(date(2026, 11, day) for day in (4, 6, 9, 11, 13, 17))
-REST_START, REST_END = date(2026, 10, 4), date(2026, 11, 17)
+# Days published by the optional collector (scripts collect.py), one provider per day. Files appear here only after
+# the collector finished writing and the publish checks passed; the copy is atomic and never overwritten.
+PUBLISHED_PROVIDERS = ("SSI", "NEO")
 _FILE = re.compile(r"(\d{4}-\d{2}-\d{2})(?:_supplement[^/\\]*)?\.sqlite\Z")
 _SYMBOL = re.compile(r"[A-Z0-9]{1,16}\Z")
 _BAND_FIELDS = ("floor_price", "ref_price", "ceiling_price")
@@ -163,14 +167,41 @@ class HistoricalDataLoader:
         with path.open("r", encoding="utf-8-sig", newline="") as source:
             yield from csv.DictReader(source)
 
+    def directories(self) -> tuple[Path, ...]:
+        """Packaged demo directory first, then published provider directories (relative to ``directory``)."""
+        return (self.directory, *(self.directory / name for name in PUBLISHED_PROVIDERS))
+
     def files(self) -> Iterator[tuple[date, Path]]:
-        for path in sorted(self.directory.glob("*.sqlite")):
-            match = _FILE.fullmatch(path.name)
-            if match is not None and path.is_file() and not path.is_symlink():
+        """Day and supplement archives. A file name seen in an earlier directory wins; later duplicates are ignored.
+
+        Only names matching ``YYYY-MM-DD[_supplement*].sqlite`` are read, so temporary publish files
+        (``*.sqlite.partial``) and the collector's working directory (``data/collector``) are never opened.
+        """
+        seen: set[str] = set()
+        for directory in self.directories():
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            for path in sorted(directory.glob("*.sqlite")):
+                match = _FILE.fullmatch(path.name)
+                if match is None or path.name in seen or not path.is_file() or path.is_symlink():
+                    continue
                 try:
-                    yield date.fromisoformat(match[1]), path
+                    day = date.fromisoformat(match[1])
                 except ValueError:
                     continue
+                seen.add(path.name)
+                yield day, path
+
+    def _named(self, name: str) -> Path | None:
+        for directory in self.directories():
+            path = directory / name
+            if path.is_file() and not path.is_symlink():
+                return path
+        return None
+
+    def available_days(self) -> tuple[date, ...]:
+        """Every day archive with a matching ``meta.trading_date`` (packaged demo days and published days)."""
+        return tuple(sorted({day for day, _ in self.legacy_files()}))
 
     def membership_intervals(self) -> list[tuple[date, date, str, tuple[str, ...]]]:
         """Read official evidence. An observed topic or a current list has no effective dates."""
@@ -208,7 +239,8 @@ class HistoricalDataLoader:
         dates count; observed lists without dates (verified=0) are ignored.
         """
         stamp = tuple(
-            (path.name, path.stat().st_mtime_ns) for _, path in self.files() if path.stem != _.isoformat()
+            (path.relative_to(self.directory).as_posix(), path.stat().st_mtime_ns)
+            for _, path in self.files() if path.stem != _.isoformat()
         )
         return self._supplement_membership(stamp)
 
@@ -253,9 +285,11 @@ class HistoricalDataLoader:
 
     @lru_cache(maxsize=16)
     def demo_membership(self, day: date) -> tuple[tuple[str, ...], bool]:
-        """Prefer explicit dated evidence. Preserve the status of the local archive cohort."""
-        if day not in DEMO_DAYS:
-            return (), False
+        """VN30 basket recorded in the day archive itself (static rows ssi_vn30/rest_vn30 dated that day).
+
+        Applies to the packaged demo days and to published days alike. A day without exactly 30 dated
+        basket symbols has no tradable set (display only). ``verified`` needs separate dated evidence.
+        """
         for _, path in self.legacy_files(day):
             with read_database(path) as db:
                 if not _checked_table(db, "static", "src,symbol,exchange_code,trading_date"):
@@ -340,8 +374,6 @@ class HistoricalDataLoader:
         for partition, path in self.legacy_files():
             if not start.astimezone(BUSINESS_ZONE).date() <= partition <= end.astimezone(BUSINESS_ZONE).date():
                 continue
-            if partition not in DEMO_DAYS:
-                continue
             symbols, _ = self.demo_membership(partition)
             with read_database(path) as db:
                 day_start = datetime.combine(partition, time.min, BUSINESS_ZONE)
@@ -374,8 +406,8 @@ class HistoricalDataLoader:
 
     def latest_supplement(self, day: date, identities: tuple[str, ...], as_of: datetime) -> dict:
         """Seek the latest visible sample by kind and identity, bounded by the simulated clock."""
-        path = self.directory / f"{day}_supplement.sqlite"
-        if not path.is_file() or not identities:
+        path = self._named(f"{day}_supplement.sqlite")
+        if path is None or not identities:
             return {}
         with read_database(path) as db:
             if not _checked_table(db, "raw_events", "id,entity,kind,raw_timestamp,received_at,payload"):
@@ -403,7 +435,7 @@ class HistoricalDataLoader:
         """Read supplement receipts in recorded order without assigning source timezones."""
         end = min(end, as_of)
         for day, path in self.files():
-            if path.stem != f"{day.isoformat()}_supplement" or day not in DEMO_DAYS or not start.astimezone(BUSINESS_ZONE).date() <= day <= end.astimezone(BUSINESS_ZONE).date():
+            if path.stem != f"{day.isoformat()}_supplement" or not start.astimezone(BUSINESS_ZONE).date() <= day <= end.astimezone(BUSINESS_ZONE).date():
                 continue
             symbols, _ = self.demo_membership(day)
             with read_database(path) as db:
@@ -463,9 +495,9 @@ class SQLiteMarketDataAdapter:
 
     def __init__(self, loader: HistoricalDataLoader, as_of: datetime | None = None) -> None:
         self.loader = loader
-        available = tuple(day for day, _ in loader.legacy_files() if day in DEMO_DAYS)
+        available = loader.available_days()
         if not available:
-            raise ValueError("Không tìm thấy file của sáu ngày mô phỏng.")
+            raise ValueError("Không tìm thấy file ngày giao dịch lịch sử nào trong data/market_data.")
         if as_of is not None and as_of.utcoffset() is None:
             raise ValueError("Mốc lịch sử cần múi giờ.")
         day = as_of.astimezone(BUSINESS_ZONE).date() if as_of else available[-1]
@@ -508,7 +540,7 @@ class SQLiteMarketDataAdapter:
         to recorded WebSocket depth only and makes no claim about SSI snapshot/delta.
         """
         if (
-            self.trading_date not in DEMO_DAYS
+            self.trading_date not in self.playback_days
             or event.get("source") != HISTORICAL_SOURCE
             or event.get("src") not in {"ws", "ssi_vn30", "ssi_hose", "rest_hose", "rest_vn30"}
             or event.get("partial") != 0
@@ -900,10 +932,13 @@ class SQLiteMarketDataAdapter:
         if table not in {"ohlcv", "securities_summary"} or not symbols:
             return
         last_visible_day = self.trading_date if self.now() >= self.closes_at else self.trading_date - timedelta(days=1)
-        start, end = max(start, REST_START), min(end, REST_END, last_visible_day)
+        end = min(end, last_visible_day)  # no data after the simulated day is visible
         if start > end:
             return
         intervals = self.loader.membership_intervals() + self.loader.supplement_membership()
+        # Daily bars/summaries of a symbol in today's basket stay visible for its own chart history, even on
+        # earlier days that have no dated membership evidence (display only; never used for matching).
+        current = set(self.loader.demo_membership(self.trading_date)[0])
         streams = []
         with ExitStack() as stack:
             for partition, path in self.loader.files():
@@ -928,11 +963,11 @@ class SQLiteMarketDataAdapter:
                     day = date.fromisoformat(raw_day)
                 except (TypeError, ValueError):
                     continue
-                if day in DEMO_DAYS:
-                    members, _ = self.loader.demo_membership(day)
+                members, _ = self.loader.demo_membership(day)
+                if members:
                     if symbol not in members:
                         continue
-                elif not any(low <= day <= high and symbol in members for low, high, _, members in intervals):
+                elif symbol not in current and not any(low <= day <= high and symbol in members for low, high, _, members in intervals):
                     continue
                 selected = None
                 conflict = False

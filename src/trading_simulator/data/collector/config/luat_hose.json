@@ -1,0 +1,84 @@
+{
+  "mo_ta": "Luật HOSE dùng chung cho bộ thu thập, Exchange Rule Engine và Trading Session Engine (kế thừa OrderTempo). Sửa file này khi quy định thay đổi; mã nguồn chỉ đọc file. Chỉ giữ phần thuộc phạm vi Trading Simulator: phí, thuế, sức mua, T+2 và quy tắc LO/Hybrid Matching vẫn theo nghiệp vụ hiện tại của Trading Simulator.",
+  "hieu_luc_tu": "2025-05-05",
+  "nguon": [
+    "HOSE: Quy dinh giao dich tren he thong moi, cong bo 29/04/2025",
+    "Thong tu 120/2020/TT-BTC (VBHN 44/VBHN-BTC nam 2025)",
+    "Quyet dinh 352/QD-SGDHCM (2021)",
+    "Thong tu 119/2020/TT-BTC (thanh toan T+2)"
+  ],
+  "phien": [
+    {
+      "ma": "TRUOC_GIO",
+      "ten": "Truoc gio giao dich",
+      "tu": "00:00",
+      "den": "09:00"
+    },
+    {
+      "ma": "ATO",
+      "ten": "Khop lenh dinh ky mo cua",
+      "tu": "09:00",
+      "den": "09:15"
+    },
+    {
+      "ma": "LT_SANG",
+      "ten": "Khop lenh lien tuc sang",
+      "tu": "09:15",
+      "den": "11:30"
+    },
+    {
+      "ma": "NGHI_TRUA",
+      "ten": "Nghi trua",
+      "tu": "11:30",
+      "den": "13:00"
+    },
+    {
+      "ma": "LT_CHIEU",
+      "ten": "Khop lenh lien tuc chieu",
+      "tu": "13:00",
+      "den": "14:30"
+    },
+    {
+      "ma": "ATC",
+      "ten": "Khop lenh dinh ky dong cua",
+      "tu": "14:30",
+      "den": "14:45"
+    },
+    {
+      "ma": "SAU_GIO",
+      "ten": "Sau gio khop lenh",
+      "tu": "14:45",
+      "den": "24:00"
+    }
+  ],
+  "buoc_gia": [
+    {
+      "duoi": 10000,
+      "buoc": 10
+    },
+    {
+      "duoi": 50000,
+      "buoc": 50
+    },
+    {
+      "duoi": null,
+      "buoc": 100
+    }
+  ],
+  "lo": 100,
+  "bien_do_pct": 7,
+  "trang_thai_ma": {
+    "_ghi_chu": "Trạng thái mã trong dữ liệu lịch sử được phép/chặn giao dịch mô phỏng (giữ như chính sách demo đã duyệt, cộng các trạng thái OrderTempo chặn).",
+    "cho_phep": [
+      "NORMAL",
+      "ACTIVE"
+    ],
+    "chan": [
+      "SUSPENDED",
+      "RESTRICTED",
+      "HALTED",
+      "HALT",
+      "DELISTED"
+    ]
+  }
+}

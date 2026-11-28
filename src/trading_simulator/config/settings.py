@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     initial_cash: int = Field(default=1_000_000_000, ge=0)
     default_exchange: str = "HOSE"
     simulation_mode: bool = True
-    market_data_source: str = "SSI"
+    market_data_source: str = "SQLITE_HISTORICAL"  # Historical Replay is the only trading mode
     historical_as_of: str | None = None
     settlement_poll_interval_seconds: int = Field(default=60, ge=1)
 

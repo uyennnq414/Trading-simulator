@@ -10,9 +10,6 @@ from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from trading_simulator.api.ssi.client import RealSSIAdapter
-from trading_simulator.api.ssi.exceptions import SSIConfigurationError
-from trading_simulator.api.ssi.websocket_client import SSIWebSocketClient
 from trading_simulator.api.routes.analytics_routes import router as analytics_router
 from trading_simulator.api.routes.market_routes import router as market_router, synchronize_market_display
 from trading_simulator.api.routes.portfolio_routes import router as portfolio_router
@@ -24,9 +21,9 @@ from trading_simulator.config.settings import ConfigError, get_settings
 from trading_simulator.data.database.connection import SessionFactory
 from trading_simulator.services.settlement_scheduler import SettlementScheduler
 from trading_simulator.services.simulation_session_service import SimulationSessionService
-from trading_simulator.services.ssi_credential_service import SSICredentialService
 from trading_simulator.services.shared_runtime import SharedRuntime
 from trading_simulator.data.ingestion.data_scheduler import DataScheduler
+from trading_simulator.data.ingestion.business_config_seed import register_historical_day
 from trading_simulator.data.ingestion.historical_data_loader import (
     HISTORICAL_SOURCE, HistoricalDataLoader, SQLiteMarketDataAdapter,
 )
@@ -43,6 +40,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level, settings.log_file)
     market_files = HistoricalDataLoader()
     historical = settings.market_data_source == HISTORICAL_SOURCE
+    if not historical:
+        # Historical Replay is the only trading mode. SSI/NEO are used only by the offline collector
+        # (collect.py); the backend opens no realtime connection and accepts no business writes here.
+        read_only_startup = True
+        logging.getLogger(__name__).warning("REALTIME_TRADING_DISABLED: set MARKET_DATA_SOURCE=SQLITE_HISTORICAL")
     app.state.historical_adapter = None
     if historical:
         as_of = datetime.fromisoformat(settings.historical_as_of) if settings.historical_as_of else None
@@ -108,31 +110,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     idempotency_key=f"demo-switch:{switch_key}",
                     profile_id=HISTORICAL_SOURCE if historical else "SSI",
                 )
-    if not read_only_startup and os.getenv("TRADING_SIMULATOR_INITIALIZE_SSI_SESSION") == "1":
-        if settings.simulation_mode and settings.market_data_source == "SSI":
-            try:
-                with SessionFactory() as session:
-                    created = SimulationSessionService(session).ensure_ssi_cash()
-                logging.getLogger(__name__).info(
-                    "SSI CASH startup account %s", "created" if created else "reused"
-                )
-            except (ConfigError, SQLAlchemyError) as exc:
-                logging.getLogger(__name__).warning(
-                    "SSI CASH startup account unavailable (%s)", type(exc).__name__
-                )
-        else:
-            logging.getLogger(__name__).warning("SSI CASH startup requires simulation mode and SSI")
-    runtime = SharedRuntime(SessionFactory, read_only=read_only_startup, vn30=market_files.constituents)
-    ssi_adapter = None
-    ssi_stream = None
-    if settings.market_data_source == "SSI":
+    if historical and not read_only_startup:
+        # New published days need their VN30 equities in Security (insert-only, idempotent).
         try:
-            credentials = SSICredentialService(settings).resolve()
-            ssi_stream = SSIWebSocketClient(settings, credentials, runtime)
-            ssi_adapter = RealSSIAdapter(settings, authentication=ssi_stream)
-        except (ConfigError, SSIConfigurationError):
-            ssi_stream = None
-            logging.getLogger(__name__).warning("SSI Market Data unavailable, serving local data")
+            registered = register_historical_day(SessionFactory, app.state.historical_adapter.trading_date, market_files)
+            if registered["securities_inserted"]:
+                logging.getLogger(__name__).info("Historical securities registered: %s", registered)
+        except (SQLAlchemyError, ValueError):
+            logging.getLogger(__name__).warning("HISTORICAL_SECURITY_REGISTRATION_UNAVAILABLE")
+    runtime = SharedRuntime(SessionFactory, read_only=read_only_startup, vn30=market_files.constituents)
+    ssi_adapter = None  # realtime SSI disabled (Historical Replay only)
+    ssi_stream = None
     app.state.shared_runtime = runtime
     app.state.ssi_adapter = ssi_adapter
     app.state.ssi_stream = ssi_stream

@@ -1,6 +1,8 @@
 import json
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,63 @@ class ExchangeRule:
     source_reference: str | None
 
 
+CONFIG_RULE_EXCHANGE = "HOSE"
+# Session codes of config/luat_hose.json -> simulator session states. The simulator keeps its own business:
+# LO orders are placed, amended, cancelled and matched only in the continuous windows.
+_CONFIG_SESSIONS = {"ATO": "ATO", "LT_SANG": "CONTINUOUS", "LT_CHIEU": "CONTINUOUS", "ATC": "ATC"}
+
+
+@lru_cache(maxsize=1)
+def config_hose_rules() -> tuple[ExchangeRule, ...]:
+    """HOSE equity rules from the shared OrderTempo configuration (cau_hinh.luat(), config/luat_hose.json).
+
+    The only HOSE rule source; effective from ``hieu_luc_tu`` without an end date. Loaded once per process.
+    """
+    from trading_simulator.data.collector import cau_hinh as CH
+
+    try:
+        raw = CH.luat()
+        start = CH.hieu_luc_luat()
+        version = f"OT-HOSE-{CH.ma_bam_lich()}"
+        lower, bands = 0, []
+        for step in raw["buoc_gia"]:
+            upper = step["duoi"]
+            bands.append({"lower": lower, "upper": upper, "tick": int(step["buoc"])})
+            lower = upper
+        lot = int(raw["lo"])
+        rate = str(Decimal(str(raw["bien_do_pct"])) / 100)
+        statuses = raw["trang_thai_ma"]
+        allowed, blocked = list(statuses["cho_phep"]), list(statuses["chan"])
+        windows = []
+        for phase in raw["phien"]:
+            state = _CONFIG_SESSIONS.get(phase["ma"])
+            if state is None:
+                continue
+            active = state == "CONTINUOUS"
+            windows.append({
+                "state": state, "start": phase["tu"], "end": phase["den"],
+                "allowed_order_types": ["LIMIT"] if active else [],
+                "allowed_actions": {action: active for action in ("PLACE", "AMEND", "CANCEL", "MATCH")},
+            })
+        source = "ORDERTEMPO_CONFIG: luat_hose.json; " + "; ".join(raw.get("nguon", []))
+    except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise ConfigError(f"Shared HOSE rule configuration unreadable ({type(exc).__name__}).") from exc
+    values = {
+        "BAND": {"rates_by_status": {status: rate for status in allowed}},
+        "TICK": {"bands": bands},
+        "LOT": {"lot_size": lot, "odd_lot_min": 1, "odd_lot_max": lot - 1, "allow_odd_lot": False},
+        "STATUS": {"allowed_statuses": allowed, "blocked_statuses": blocked},
+        "SESSION": {"timezone": "Asia/Ho_Chi_Minh", "windows": windows},
+    }
+    return tuple(
+        ExchangeRule(
+            exchange=CONFIG_RULE_EXCHANGE, security_type="EQUITY", rule_type=rule_type, rule_value=value,
+            config_version=version, effective_from=start, effective_to=None, source_reference=source[:512],
+        )
+        for rule_type, value in values.items()
+    )
+
+
 class ExchangeRuleEngine:
     def __init__(self, session: Session, *, historical_demo: bool = False) -> None:
         self._session = session
@@ -38,6 +97,12 @@ class ExchangeRuleEngine:
     def active_rules(
         self, exchange: str, security_type: str, *, on_date: date
     ) -> dict[str, ExchangeRule]:
+        if exchange.upper() == CONFIG_RULE_EXCHANGE:
+            # One HOSE source shared with the collector and the trading/settlement calendar. Database HOSE
+            # rule versions (demo, VN-EQUITY-6.3) are kept for audit but not consulted.
+            if security_type.upper() != "EQUITY":
+                return {}
+            return {rule.rule_type: rule for rule in config_hose_rules() if rule.effective_from <= on_date}
         statement = select(ExchangeRuleConfig).where(
             ExchangeRuleConfig.exchange == exchange.upper(),
             ExchangeRuleConfig.security_type == security_type.upper(),

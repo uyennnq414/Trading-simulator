@@ -1,0 +1,16 @@
+{
+  "mo_ta": "Tham số bộ thu thập dữ liệu (chỉ phần tải lịch sử SSI).",
+  "lich_su": {
+    "_ghi_chu": "Lịch sử SSI cho Trading Simulator: chỉ VN30 và chỉ số VNINDEX/VN30 (HOSE). Không tải chỉ số HNX/UPCoM. Lần đầu tải 60 ngày tổng hợp/trần sàn và 1 năm nến ngày: đủ cho biểu đồ 1 tháng.",
+    "lan_dau_ngay": 60,
+    "so_nam_nen_ngay": 1,
+    "chi_so": [
+      "VNINDEX",
+      "VN30"
+    ],
+    "cua_so_phut_ngay": 7,
+    "phut_toan_san_ngay": 30,
+    "chi_so_phu": [],
+    "chi_so_phu_ngay": 30
+  }
+}

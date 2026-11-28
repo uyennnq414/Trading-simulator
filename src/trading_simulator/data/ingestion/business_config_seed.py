@@ -223,6 +223,51 @@ def _seed_calendar(engine, spec: dict, *, operational_from: date) -> dict:
     return report
 
 
+def _day_candidates(loader: HistoricalDataLoader, day: date, partition: Path, candidates: dict, conflicts: set) -> bool:
+    """Collect HOSE equities of the day's dated VN30 basket from the archive's own static rows."""
+    symbols, _ = loader.demo_membership(day)
+    if not symbols:
+        return False
+    cutoff = datetime.combine(day, time(15), BUSINESS_ZONE)
+    for row in loader.day_rows("static", day, identities=symbols, as_of=cutoff):
+        symbol = row["symbol"]
+        name = row.get("stock_name")
+        if row.get("stock_type") not in ("ST", "EQUITY"):
+            if row.get("stock_type"):
+                conflicts.add(symbol)
+            continue
+        if isinstance(name, str) and name.strip():
+            candidates[symbol] = {
+                "symbol": symbol, "name": name.strip()[:256], "exchange": "HOSE",
+                "security_type": "EQUITY", "is_active": True,
+                "source_reference": f"SIMULATED_VN30_COHORT:{partition.name}:static:{row['id']}",
+            }
+    return True
+
+
+def register_historical_day(session_factory, day: date, loader: HistoricalDataLoader | None = None) -> dict:
+    """Insert-only registration of the selected day's VN30 equities (published collector days included).
+
+    Existing Security rows are never updated; a symbol whose archive type is not an equity is skipped.
+    No rules or calendars are created here: trading on a day without sourced rules/calendar stays blocked.
+    """
+    loader = loader or HistoricalDataLoader()
+    candidates: dict = {}
+    conflicts: set = set()
+    for partition_day, partition in loader.legacy_files(day):
+        _day_candidates(loader, partition_day, partition, candidates, conflicts)
+    for symbol in conflicts:
+        candidates.pop(symbol, None)
+    if not candidates:
+        return {"securities_inserted": 0, "security_conflicts": sorted(conflicts)}
+    with session_factory() as session, session.begin():
+        inserted = session.execute(
+            sqlite_insert(Security.__table__).on_conflict_do_nothing(index_elements=["symbol"]),
+            list(candidates.values()),
+        ).rowcount
+    return {"securities_inserted": inserted, "security_conflicts": sorted(conflicts)}
+
+
 def _seed_historical_demo(engine, manifest: dict) -> dict:
     """Import the bounded VN30 demo and preserve pre-existing security records/calendars."""
     loader = HistoricalDataLoader()
@@ -232,24 +277,8 @@ def _seed_historical_demo(engine, manifest: dict) -> dict:
     for day, partition in loader.legacy_files():
         if day not in DEMO_DAYS:
             continue
-        symbols, _ = loader.demo_membership(day)
-        if not symbols:
-            continue
-        available_days.add(day)
-        cutoff = datetime.combine(day, time(15), BUSINESS_ZONE)
-        for row in loader.day_rows("static", day, identities=symbols, as_of=cutoff):
-            symbol = row["symbol"]
-            name = row.get("stock_name")
-            if row.get("stock_type") not in ("ST", "EQUITY"):
-                if row.get("stock_type"):
-                    conflicts.add(symbol)
-                continue
-            if isinstance(name, str) and name.strip():
-                candidates[symbol] = {
-                    "symbol": symbol, "name": name.strip()[:256], "exchange": "HOSE",
-                    "security_type": "EQUITY", "is_active": True,
-                    "source_reference": f"SIMULATED_VN30_COHORT:{partition.name}:static:{row['id']}",
-                }
+        if _day_candidates(loader, day, partition, candidates, conflicts):
+            available_days.add(day)
     if not candidates:
         raise ValueError("No dated HOSE VN30 simulation equities were found.")
     for symbol in conflicts:

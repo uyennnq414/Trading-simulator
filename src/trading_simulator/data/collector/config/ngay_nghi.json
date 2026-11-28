@@ -1,0 +1,24 @@
+{
+  "mo_ta": "Ngay nghi le san HOSE (khong giao dich). Bo sung theo thong bao chinh thuc cua HOSE moi nam.",
+  "huong_dan": "Lịch dùng chung cho bộ thu thập, Trading Session Engine và Settlement T+2. Mỗi năm: thêm các ngày nghỉ của năm vào 'ngay' theo thông báo chính thức của HOSE/VSDC, rồi thêm năm đó vào 'nam_day_du'. Chỉ năm có trong 'nam_day_du' (liên tiếp, kể từ năm đầu tiên) mới được coi là có lịch đầy đủ; ngày ngoài phạm vi đó là NEEDS_CALENDAR. Thứ Bảy, Chủ nhật luôn nghỉ. Sau khi sửa: khởi động lại ứng dụng (stop.bat, start.bat) và bộ thu thập.",
+  "nam_day_du": [
+    2026
+  ],
+  "ngay": [
+    "2026-01-01",
+    "2026-02-16",
+    "2026-02-17",
+    "2026-02-18",
+    "2026-02-19",
+    "2026-02-20",
+    "2026-04-27",
+    "2026-04-30",
+    "2026-05-01",
+    "2026-08-31",
+    "2026-09-01",
+    "2026-09-02",
+    "2026-11-24",
+    "2027-01-01"
+  ],
+  "ghi_chu": "Lich nghi Tet, 10/3 AL, 30/4-1/5, 2/9 cua 2026 lap theo lich nghi le chung; can doi chieu thong bao cua HOSE."
+}
