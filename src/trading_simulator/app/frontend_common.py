@@ -86,7 +86,10 @@ class BackendClient:
         self._render_reads: dict[str, ApiResponse] = {}
 
     def begin_render(self) -> None:
-        """Reuse identical reads only during one render, never stale across reruns."""
+        """Reuse identical reads only during one render, never stale across reruns.
+
+        Auto-refreshing fragments rerun without a full page run, so each of them calls this first; otherwise
+        they would keep showing the reads cached by the last full page run."""
         self._render_reads.clear()
 
     def close(self) -> None:
@@ -548,6 +551,7 @@ def _notification_poller(client: BackendClient) -> None:
     Seen keys are kept per (session, account); the first poll of a browser session
     only records existing keys, so refresh/reconnect never replays old toasts.
     """
+    client.begin_render()  # fragment rerun: read fresh notifications, not the last full page run's cache
     scope = _notification_scope()
     if scope is None:
         return
@@ -881,6 +885,8 @@ def attach_styles() -> None:
 
 
 _APP_CSS = """
+/* Auto-refresh (fragments) and button reruns: keep content steady instead of fading it while it re-renders. */
+[data-stale="true"] { opacity:1 !important; transition:none !important; }
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 :root {
   color-scheme: light;

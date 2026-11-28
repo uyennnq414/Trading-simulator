@@ -124,57 +124,75 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                 st.code(tail, language="text")
 
 
-def _render_historical_market(client: BackendClient) -> None:
+@st.fragment(run_every=1.0)
+def _historical_controls(client: BackendClient) -> None:
+    """Đồng hồ và nút điều khiển: tự làm mới mỗi giây; bấm nút chỉ chạy lại khối này, không chạy lại cả trang."""
+    client.begin_render()  # đọc trạng thái mới, không dùng lại dữ liệu đã cache của lần chạy cả trang
     session = client.get("/market/sessions")
     session_data = session.data if session.ok and isinstance(session.data, dict) else {}
     st.session_state["frontend_market_sessions"] = session_data
     phase = session_data.get("state")
+    info, speed_col, play_col, pause_col, refresh_col, settle_col = st.columns(
+        [2.6, 1.15, 1.25, 1.1, 0.95, 1.2], vertical_alignment="center",
+    )
+    flag = next(iter(session_data.get("sessions") or ()), {}).get("state")
+    as_of = session_data.get("as_of")
+    day_text = ""
+    try:
+        day_text = date.fromisoformat(str(session_data.get("trading_date"))).strftime("%d/%m/%Y")
+    except ValueError:
+        pass
+    info.markdown(
+        f"<div class='mw-clock'><b>{escape_text(day_text) or '—'}</b> · {escape_text(_PHASES.get(phase, 'Chưa sẵn sàng'))}"
+        f"<span>{escape_text(_FLAGS.get(flag, 'Chưa có trạng thái phiên'))} · mốc {escape_text(vi_timestamp(as_of)[-8:] if as_of else '—')}</span></div>",
+        unsafe_allow_html=True,
+    )
+    if "clock_speed" not in st.session_state and session_data.get("speed") in (1, 5, 10):
+        # A new or reloaded page starts at the running speed instead of resetting the playback to x1.
+        st.session_state["clock_speed"] = session_data["speed"]
+    speed = speed_col.selectbox("Tốc độ", [1, 5, 10], format_func=lambda x: f"x{x}", key="clock_speed",
+                                label_visibility="collapsed")
+    action = None
+    blocked = phase == "COMPLETED" or bool(session_data.get("playback_reason")) or phase is None
+    if play_col.button("Phát", icon=":material/play_arrow:", type="primary", disabled=blocked,
+                       use_container_width=True, key="clock_play"):
+        action = "play"
+    if pause_col.button("Dừng", icon=":material/pause:", disabled=phase != "RUNNING",
+                        use_container_width=True, key="clock_pause"):
+        action = "pause"
+    refresh_col.button("", icon=":material/refresh:", use_container_width=True, key="clock_refresh",
+                       help="Làm mới đến mốc hiện tại")
+    if settle_col.button("Đến T+2", disabled=phase != "COMPLETED", use_container_width=True, key="clock_settle",
+                         help="Tiến đồng hồ đến ngày thanh toán của các giao dịch đã khớp"):
+        action = "settlement"
+    if phase == "RUNNING" and session_data.get("speed") not in (None, speed):
+        # Changing x1/x5/x10 while playing applies at once (no extra click on Phát).
+        action = action or "play"
+    if action:
+        response = client.post("/simulation/sessions/clock", json_body={"action": action, "speed": speed})
+        if response.ok and isinstance(response.data, dict):
+            st.session_state["historical_clock_notice"] = response.data.get("settlement_status")
+            st.rerun(scope="fragment")
+        else:
+            st.warning("Thao tác chưa khả dụng cho phiên đang xem (cần phiên mô phỏng có ghi nghiệp vụ).")
+    notice = st.session_state.pop("historical_clock_notice", None)
+    if notice:
+        st.info({"NO_PENDING": "Chưa phát sinh nghĩa vụ thanh toán.", "NEEDS_CALENDAR": "Chưa đủ lịch thanh toán.",
+                 "SETTLED": "Đã xử lý nghĩa vụ đến hạn T+2."}.get(notice, "Chưa thể hoàn tất thanh toán."))
+    if session_data.get("playback_reason"):
+        st.warning("Đọc dữ liệu bị gián đoạn. Trang đang giữ mốc đã đọc; mở lại phiên để tiếp tục.")
+
+
+def _render_historical_market(client: BackendClient) -> None:
+    session = client.get("/market/sessions")
+    session_data = session.data if session.ok and isinstance(session.data, dict) else {}
+    st.session_state["frontend_market_sessions"] = session_data
     with st.container(key="card_mw_controls"):
-        info, speed_col, play_col, pause_col, refresh_col, settle_col, switch_col = st.columns(
-            [2.6, 1.15, 1.25, 1.1, 0.95, 1.2, 1.9], vertical_alignment="center",
-        )
-        flag = next(iter(session_data.get("sessions") or ()), {}).get("state")
-        as_of = session_data.get("as_of")
-        day_text = ""
-        try:
-            day_text = date.fromisoformat(str(session_data.get("trading_date"))).strftime("%d/%m/%Y")
-        except ValueError:
-            pass
-        info.markdown(
-            f"<div class='mw-clock'><b>{escape_text(day_text) or '—'}</b> · {escape_text(_PHASES.get(phase, 'Chưa sẵn sàng'))}"
-            f"<span>{escape_text(_FLAGS.get(flag, 'Chưa có trạng thái phiên'))} · mốc {escape_text(vi_timestamp(as_of)[-8:] if as_of else '—')}</span></div>",
-            unsafe_allow_html=True,
-        )
-        speed = speed_col.selectbox("Tốc độ", [1, 5, 10], format_func=lambda x: f"x{x}", key="clock_speed",
-                                    label_visibility="collapsed")
-        action = None
-        blocked = phase == "COMPLETED" or bool(session_data.get("playback_reason")) or phase is None
-        if play_col.button("Phát", icon=":material/play_arrow:", type="primary", disabled=blocked,
-                           use_container_width=True, key="clock_play"):
-            action = "play"
-        if pause_col.button("Dừng", icon=":material/pause:", disabled=phase != "RUNNING",
-                            use_container_width=True, key="clock_pause"):
-            action = "pause"
-        refresh_col.button("", icon=":material/refresh:", use_container_width=True, key="clock_refresh",
-                           help="Làm mới đến mốc hiện tại")
-        if settle_col.button("Đến T+2", disabled=phase != "COMPLETED", use_container_width=True, key="clock_settle",
-                             help="Tiến đồng hồ đến ngày thanh toán của các giao dịch đã khớp"):
-            action = "settlement"
+        bar, switch_col = st.columns([8.25, 1.9], vertical_alignment="center")
+        with bar:
+            _historical_controls(client)
         with switch_col:
             _render_source_controls(client, historical=True, session_data=session_data)
-        if action:
-            response = client.post("/simulation/sessions/clock", json_body={"action": action, "speed": speed})
-            if response.ok and isinstance(response.data, dict):
-                st.session_state["historical_clock_notice"] = response.data.get("settlement_status")
-                st.rerun()
-            else:
-                st.warning("Thao tác chưa khả dụng cho phiên đang xem (cần phiên mô phỏng có ghi nghiệp vụ).")
-        notice = st.session_state.pop("historical_clock_notice", None)
-        if notice:
-            st.info({"NO_PENDING": "Chưa phát sinh nghĩa vụ thanh toán.", "NEEDS_CALENDAR": "Chưa đủ lịch thanh toán.",
-                     "SETTLED": "Đã xử lý nghĩa vụ đến hạn T+2."}.get(notice, "Chưa thể hoàn tất thanh toán."))
-        if session_data.get("playback_reason"):
-            st.warning("Đọc dữ liệu bị gián đoạn. Trang đang giữ mốc đã đọc; mở lại phiên để tiếp tục.")
     _historical_live(client)
     st.write("")
     below = st.tabs(["Sổ lệnh & tài khoản", "Quy tắc sàn", "Tổng hợp cuối ngày"])
@@ -220,6 +238,7 @@ def escape_text(value: object) -> str:
 @st.fragment(run_every=3.0)
 def _historical_live(client: BackendClient) -> None:
     """Chỉ số và bảng giá tự làm mới mỗi 3 giây trong khi đồng hồ mô phỏng đang phát."""
+    client.begin_render()  # đọc bảng giá mới, không dùng lại dữ liệu đã cache của lần chạy cả trang
     market = client.get("/market/sessions")
     if market.ok and isinstance(market.data, dict):
         st.session_state["frontend_market_sessions"] = market.data
