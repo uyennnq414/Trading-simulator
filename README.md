@@ -121,7 +121,7 @@ Thêm ngày dữ liệu mới không cần migration.
 
 Bộ thu thập chạy riêng ở backend, độc lập với ứng dụng. Bộ thu thập lỗi không ảnh hưởng tới demo. Chỉ gọi API dữ liệu thị trường của HOSE/VN30.
 
-**1. Chọn một nhà cung cấp** trong `.env`. Không đưa `.env` lên Git.
+**1. Chọn một nhà cung cấp** trong `.env`.
 
 ```ini
 DATA_PROVIDER=SSI          # DISABLED (mặc định) | SSI | NEO — không chạy song song
