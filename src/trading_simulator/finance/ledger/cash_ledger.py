@@ -33,6 +33,7 @@ class CashLedger:
             reference_id=command.reference_id,
             idempotency_key=command.idempotency_key,
             reversal_of=command.reversal_of,
+            **({"created_at": command.occurred_at} if command.occurred_at is not None else {}),
         )
         self._session.add(entry)
         self._session.flush()

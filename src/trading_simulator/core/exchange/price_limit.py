@@ -39,7 +39,10 @@ def resolve_price_band(
     if not rate.is_finite() or not 0 < rate < 1:
         raise ConfigError("BAND rate must be a decimal fraction between zero and one.")
     reference = Decimal(observation.reference_price)
-    return {"floor": reference * (1 - rate), "ceiling": reference * (1 + rate)}
+    return {
+        "floor": observation.floor if observation.floor is not None else reference * (1 - rate),
+        "ceiling": observation.ceiling if observation.ceiling is not None else reference * (1 + rate),
+    }
 
 
 def is_within_price_limits(price: int, rule_value: dict[str, Any]) -> bool:

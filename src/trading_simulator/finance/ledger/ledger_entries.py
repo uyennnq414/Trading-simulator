@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID, uuid4
 
 
@@ -11,6 +12,7 @@ class CashEntryCommand:
     reference_id: UUID | None = None
     entry_id: UUID = field(default_factory=uuid4)
     reversal_of: UUID | None = None
+    occurred_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,3 +25,4 @@ class SecuritiesEntryCommand:
     reference_id: UUID | None = None
     entry_id: UUID = field(default_factory=uuid4)
     reversal_of: UUID | None = None
+    occurred_at: datetime | None = None

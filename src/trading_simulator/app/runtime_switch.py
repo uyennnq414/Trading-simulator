@@ -1,0 +1,105 @@
+"""Restart the local app with another historical day or data source from the UI.
+
+The FastAPI lifespan configures the market source, the historical clock and the
+simulation session at startup. Rather than re-wiring those objects inside a
+running process, the UI launches a detached helper (this file run as a script)
+that runs the existing ``stop.py`` and ``start.py`` with the chosen arguments.
+The browser reconnects to Streamlit automatically once the new processes are up.
+
+Windows: ``stop.py`` uses ``taskkill /T`` which also kills children of the
+Streamlit process. The helper therefore re-launches itself once ("detach" stage)
+and the first copy exits immediately, so the worker is no longer a descendant of
+Streamlit when ``stop.py`` runs. Only plain arguments are passed; no shell is used.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+HISTORICAL_DAYS = tuple(date(2026, 11, day) for day in (4, 6, 9, 11, 13, 17))
+LOG_FILE = PROJECT_ROOT / ".local" / "runtime-switch.log"
+
+
+def start_arguments(source: str, *, day: date | None = None, new_session: bool = True) -> list[str]:
+    """Build ``start.py`` arguments; ``new_session`` opens a fresh 1 tỷ VND session."""
+    if source == "SQLITE_HISTORICAL":
+        if day not in HISTORICAL_DAYS:
+            raise ValueError("Ngày mô phỏng phải là một trong sáu ngày hỗ trợ.")
+        args = ["--source", "SQLITE_HISTORICAL", "--historical-at", f"{day.isoformat()}T09:00:00+07:00"]
+    elif source == "SSI_REALTIME":
+        args = ["--source", "SSI_REALTIME"]
+    else:
+        raise ValueError("Nguồn dữ liệu không hợp lệ.")
+    return [*args, "--confirm-switch"] if new_session else args
+
+
+def _spawn(command: list[str]) -> None:
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    with LOG_FILE.open("ab") as output:
+        if os.name == "nt":
+            flags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            subprocess.Popen(
+                command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                creationflags=flags, close_fds=True,
+            )
+        else:
+            subprocess.Popen(
+                command, cwd=PROJECT_ROOT, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                start_new_session=True, close_fds=True,
+            )
+
+
+def schedule_restart(arguments: list[str]) -> None:
+    """Called by the UI: start the detach stage and return immediately."""
+    if not (PROJECT_ROOT / "start.py").is_file() or not (PROJECT_ROOT / "stop.py").is_file():
+        raise RuntimeError("Không tìm thấy start.py/stop.py trong thư mục dự án.")
+    _spawn([sys.executable, str(Path(__file__).resolve()), "detach", sys.executable, *arguments])
+
+
+def _log(message: str) -> None:
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    with LOG_FILE.open("a", encoding="utf-8") as output:
+        output.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}\n")
+
+
+def _main(argv: list[str]) -> int:
+    stage, python, args = argv[0], argv[1], argv[2:]
+    if stage == "detach":
+        # Re-launch as the worker and exit, leaving the worker without a live parent.
+        _spawn([python, str(Path(__file__).resolve()), "work", python, *args])
+        return 0
+    time.sleep(2.0)  # let the UI finish its response
+    _log("Dừng ứng dụng hiện tại: stop.py")
+    stopped = subprocess.run([python, "stop.py"], cwd=PROJECT_ROOT, check=False)
+    _log(f"stop.py kết thúc với mã {stopped.returncode}")
+    for _ in range(30):  # wait for ports 8000/8501 to be released
+        if subprocess.run([python, "-c", _PORTS_FREE], cwd=PROJECT_ROOT, check=False).returncode == 0:
+            break
+        time.sleep(1.0)
+    _log("Khởi động lại: start.py " + " ".join(args))
+    started = subprocess.run([python, "start.py", *args], cwd=PROJECT_ROOT, check=False)
+    _log(f"start.py kết thúc với mã {started.returncode}")
+    return started.returncode
+
+
+_PORTS_FREE = (
+    "import socket,sys\n"
+    "for p in (8000,8501):\n"
+    "    s=socket.socket(); s.settimeout(0.3)\n"
+    "    busy=s.connect_ex(('127.0.0.1',p))==0; s.close()\n"
+    "    if busy: sys.exit(1)\n"
+)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv[1:]))

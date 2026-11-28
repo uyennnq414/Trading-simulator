@@ -1,4 +1,5 @@
 import heapq
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -111,6 +112,8 @@ class MatchingEngine:
         band_rule: dict[str, object],
         matching_until: datetime | None = None,
         lot_size: int = 1,
+        ssi_book_eligible: Callable[[datetime], bool] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> list[Execution]:
         """Match pending orders in priority order: O((n + f) log n + fL), n orders,
         f executions, L eligible market-liquidity levels examined per order.
@@ -123,22 +126,23 @@ class MatchingEngine:
                 f"MatchingEngine source is {self.source.value}; "
                 f"liquidity source is {liquidity.source}."
             )
-        if self.source == MarketDataSource.SSI:
+        if self.source in {MarketDataSource.SSI, MarketDataSource.SQLITE_HISTORICAL} and (
+            ssi_book_eligible is None or not ssi_book_eligible(clock())
+        ):
             return []
         status = market_state.session(exchange)
-        if status is None or not status.confirmed or not status.matching_allowed:
+        scheduled_simulation = self.source == MarketDataSource.SSI and status is None and matching_until is not None
+        if not scheduled_simulation and (status is None or not status.confirmed or not status.matching_allowed):
             return []
-        if matching_until is not None and datetime.now(UTC) >= matching_until:
+        if matching_until is not None and clock() >= matching_until:
             return []
         if type(lot_size) is not int or lot_size <= 0:
             raise ConfigError("Matching requires a positive lot size.")
+        if self.source == MarketDataSource.SQLITE_HISTORICAL and lot_size != 100:
+            raise ConfigError("Historical matching requires round lots of 100 shares.")
         if submitted.status not in {OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED}:
             return []
-        if status.state.upper() == "AUCTION":
-            raise ConfigError(
-                "Auction matching is disabled pending verified official exchange rules."
-            )
-        if status.state.upper() != "CONTINUOUS":
+        if status is not None and status.state.upper() != "CONTINUOUS":
             raise ConfigError(
                 f"MatchingEngine cannot process session state {status.state!r}."
             )
@@ -157,8 +161,6 @@ class MatchingEngine:
             for level in levels:
                 if not self._crosses(order, level.price):
                     break
-                if level.observed_quantity % lot_size:
-                    continue
                 if not is_valid_tick(level.price, tick_rule):
                     raise ValueError(f"Observed execution price {level.price} violates active tick rule.")
                 if not is_within_price_limits(level.price, band_rule):
@@ -171,10 +173,11 @@ class MatchingEngine:
                 reservation = await liquidity.reserve_up_to(level.pool_id, quantity)
                 if reservation is None:
                     continue
-                executed_at = datetime.now(UTC)
+                executed_at = clock()
                 if (
                     market_state.session(exchange) != status
                     or (matching_until is not None and executed_at >= matching_until)
+                    or (ssi_book_eligible is not None and not ssi_book_eligible(executed_at))
                 ):
                     await liquidity.release(reservation.reservation_id)
                     return executions

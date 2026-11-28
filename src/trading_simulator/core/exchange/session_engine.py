@@ -65,19 +65,21 @@ class SessionEngine:
 
     def matching_deadline(
         self, exchange: str, security_type: str, *, at: datetime,
-        observed: SessionStatus | None,
+        observed: SessionStatus | None, allow_schedule_only: bool = False,
     ) -> datetime | None:
         """Require a confirmed market observation in the same scheduled continuous window."""
         scheduled = self._scheduled_window(exchange, security_type, at)
         if scheduled is None:
             return None
         window, deadline = scheduled
-        return deadline if self.is_matching_window(window, at=at, observed=observed) else None
+        return deadline if self._matching_window(
+            window, exchange, security_type, at=at, observed=observed, allow_schedule_only=allow_schedule_only,
+        ) else None
 
     @classmethod
     def is_matching_window(
         cls, window: dict[str, Any] | None, *, at: datetime,
-        observed: SessionStatus | None,
+        observed: SessionStatus | None, allow_schedule_only: bool = False,
     ) -> bool:
         if window is None:
             return False
@@ -85,7 +87,10 @@ class SessionEngine:
         return (
             isinstance(actions, dict)
             and actions.get("MATCH") is True
-            and cls._confirmed_continuous(window, at, observed)
+            and (
+                cls._confirmed_continuous(window, at, observed)
+                or (allow_schedule_only and observed is None and window.get("state") == "CONTINUOUS")
+            )
         )
 
     def allows(
@@ -98,6 +103,7 @@ class SessionEngine:
         order_type: str | None = None,
         observed: SessionStatus | None = None,
         require_observation: bool = False,
+        allow_schedule_only: bool = False,
     ) -> bool:
         window = self.session_window(exchange, security_type, at)
         if window is None:
@@ -112,8 +118,38 @@ class SessionEngine:
         if not isinstance(allowed, bool):
             raise ConfigError(f"SESSION window must define boolean action '{action}'.")
         if action in {"PLACE", "AMEND", "MATCH"} and require_observation:
-            return allowed and self._confirmed_continuous(window, at, observed)
+            return allowed and self._matching_window(
+                window, exchange, security_type, at=at, observed=observed, allow_schedule_only=allow_schedule_only,
+            )
         return allowed
+
+    def _matching_window(
+        self, window: dict[str, Any], exchange: str, security_type: str, *,
+        at: datetime, observed: SessionStatus | None, allow_schedule_only: bool,
+    ) -> bool:
+        if self.is_matching_window(window, at=at, observed=observed, allow_schedule_only=allow_schedule_only):
+            return True
+        if (
+            not self._rules.historical_demo or window.get("state") != "CONTINUOUS"
+            or window.get("allowed_actions", {}).get("MATCH") is not True
+            or observed is None or not observed.confirmed or not observed.matching_allowed
+            or observed.state != "CONTINUOUS" or observed.observed_at.utcoffset() is None
+            or observed.observed_at > at
+        ):
+            return False
+        # A recorded LO flag may lead the scheduled start. Never carry a morning
+        # flag into the afternoon or start matching before the planned window opens.
+        local = at.astimezone(_BUSINESS_ZONE)
+        flag = observed.observed_at.astimezone(_BUSINESS_ZONE)
+        if flag.date() != local.date():
+            return False
+        rules = self._rules.require_rule(exchange, security_type, "SESSION", on_date=local.date())
+        earliest = max(
+            (item["end"] for item in rules.rule_value["windows"]
+             if item["state"] == "CONTINUOUS" and item["end"] <= window["start"]),
+            default="00:00",
+        )
+        return time.fromisoformat(earliest) <= flag.time() < time.fromisoformat(window["start"])
 
     @classmethod
     def _confirmed_continuous(

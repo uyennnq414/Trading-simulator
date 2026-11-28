@@ -37,9 +37,8 @@ class Settings(BaseSettings):
     default_exchange: str = "HOSE"
     simulation_mode: bool = True
     market_data_source: str = "SSI"
-    auction_enabled: bool = False
+    historical_as_of: str | None = None
     settlement_poll_interval_seconds: int = Field(default=60, ge=1)
-    redis_url: str | None = None
 
     @property
     def database_path(self) -> Path:
@@ -60,8 +59,10 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_market_data_source(cls, value: str) -> str:
         normalized = value.strip().upper()
+        if normalized == "SSI_REALTIME":
+            return MarketDataSource.SSI.value
         if normalized not in {source.value for source in MarketDataSource}:
-            raise ValueError("MARKET_DATA_SOURCE must be FAKE or SSI")
+            raise ValueError("MARKET_DATA_SOURCE must be SSI_REALTIME, SQLITE_HISTORICAL, or legacy FAKE")
         return normalized
 
 

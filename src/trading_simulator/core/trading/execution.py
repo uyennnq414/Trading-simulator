@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC
 from uuid import UUID
 
 from sqlalchemy import select
@@ -121,7 +122,22 @@ class ExecutionRecorder:
         order = self._session.scalar(statement)
         if order is None:
             raise KeyError(f"Unknown persisted order {execution.order_id}.")
-        self._lock_active_session(order.account_id)
+        simulation_session_id = self._lock_active_session(order.account_id)
+        if liquidity.simulation_session_id != simulation_session_id:
+            raise ConfigError("Execution and liquidity belong to different simulation sessions.")
+        managed = oms.get_order(order.order_id)
+        priority_at = order.priority_timestamp.replace(tzinfo=order.priority_timestamp.tzinfo or UTC)
+        if (
+            managed is None
+            or order.limit_price != managed.limit_price
+            or order.quantity != managed.quantity
+            or order.side != managed.side
+            or order.order_type != managed.order_type
+            or order.executed_quantity != managed.executed_quantity
+            or priority_at != managed.priority_timestamp
+            or order.sequence_number != managed.sequence_number
+        ):
+            raise ConfigError("Order priority or reservation changed before execution.")
         if (
             order.account_id != execution.account_id
             or order.symbol != execution.symbol.upper()
@@ -189,6 +205,10 @@ class ExecutionRecorder:
                 )
             )
             if self._ledger_stager is not None:
+                # Persist the order fill state first: the ledger stager re-reads the
+                # order with populate_existing (autoflush is off), which would otherwise
+                # discard the in-memory executed_quantity update and reject the posting.
+                self._session.flush()
                 self._ledger_stager(
                     self._session, execution, source=liquidity.source.value
                 )
@@ -232,14 +252,11 @@ class ExecutionRecorder:
         self._session.flush()
         return True
 
-    def _lock_active_session(self, account_id: UUID) -> None:
-        simulation_session_id = self._session.scalar(
-            select(SimulationAccount.simulation_session_id).where(
-                SimulationAccount.account_id == account_id
-            )
-        )
-        if simulation_session_id is None:
-            raise ConfigError("Execution account has no simulation session.")
+    def _lock_active_session(self, account_id: UUID) -> UUID:
+        account = self._session.get(SimulationAccount, account_id)
+        if account is None or not account.is_active:
+            raise ConfigError("Execution requires an active simulation account.")
+        simulation_session_id = account.simulation_session_id
         owner_id = self._session.scalar(
             select(SimulationSession.owner_id).where(
                 SimulationSession.simulation_session_id == simulation_session_id
@@ -265,3 +282,4 @@ class ExecutionRecorder:
             or simulation_session.status != "ACTIVE"
         ):
             raise ConfigError("Cannot create executions for an archived simulation session.")
+        return simulation_session_id

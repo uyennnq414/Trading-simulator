@@ -256,9 +256,13 @@ class MarketSnapshotAudit(Base):
         Index("ix_market_snapshot_audit_source_fingerprint", "source", "fingerprint"),
         Index("ix_market_snapshot_audit_symbol_created", "symbol", "created_at"),
         Index("ix_market_snapshot_audit_status_created", "status", "created_at"),
+        Index("ix_market_snapshot_audit_scope_fingerprint", "source", "simulation_session_id", "fingerprint"),
     )
 
     audit_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    simulation_session_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("simulation_sessions.simulation_session_id")
+    )
     source: Mapped[str] = mapped_column(String(16), nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     source_event_id: Mapped[str | None] = mapped_column(String(128))
@@ -285,6 +289,20 @@ class MarketSnapshotState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class ScopedMarketSnapshotState(Base):
+    __tablename__ = "scoped_market_snapshot_states"
+
+    source: Mapped[str] = mapped_column(String(24), primary_key=True)
+    simulation_session_id: Mapped[UUID] = mapped_column(
+        ForeignKey("simulation_sessions.simulation_session_id"), primary_key=True
+    )
+    symbol: Mapped[str] = mapped_column(ForeignKey("securities.symbol"), primary_key=True)
+    last_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class Order(Base):
@@ -622,6 +640,9 @@ class MarketLiquidityPool(Base):
             name="ck_liquidity_pool_quantities",
         ),
         Index("ix_liquidity_pool_symbol_observed", "symbol", "observed_at"),
+        Index("uq_liquidity_pool_scope_level", "source", "simulation_session_id",
+              "symbol", "side", "price", unique=True,
+              sqlite_where=text("simulation_session_id IS NOT NULL")),
         UniqueConstraint(
             "source", "symbol", "side", "price", "source_event_id",
             name="uq_liquidity_snapshot_level",
@@ -629,6 +650,9 @@ class MarketLiquidityPool(Base):
     )
 
     pool_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    simulation_session_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("simulation_sessions.simulation_session_id")
+    )
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="FAKE")
     symbol: Mapped[str] = mapped_column(ForeignKey("securities.symbol"), nullable=False, index=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
@@ -1445,3 +1469,37 @@ class SSICredential(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class OrderViewState(Base):
+    """Display-only state of an order (hidden from the active order book).
+
+    Hiding never deletes or modifies the order, its events, executions, ledger or
+    analytics; it only filters the default order-book view (migration 0030).
+    """
+
+    __tablename__ = "order_view_states"
+    __table_args__ = (Index("ix_order_view_states_account_hidden", "account_id", "hidden_at"),)
+
+    order_id: Mapped[UUID] = mapped_column(ForeignKey("orders.order_id"), primary_key=True)
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("simulation_accounts.account_id"), nullable=False)
+    hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class NotificationState(Base):
+    """Read/dismiss state of a derived order notification (migration 0030).
+
+    Notifications themselves are derived from committed order events, rejected-order
+    records, executions and settlement obligations; this table stores only the
+    per-account display state, keyed by the stable notification key.
+    """
+
+    __tablename__ = "notification_states"
+    __table_args__ = (Index("ix_notification_states_account_source", "account_id", "source"),)
+
+    account_id: Mapped[UUID] = mapped_column(ForeignKey("simulation_accounts.account_id"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    notification_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

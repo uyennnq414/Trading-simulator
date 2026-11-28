@@ -4,11 +4,12 @@ import asyncio
 import json
 import logging
 from collections import OrderedDict
+from collections.abc import AsyncIterable, Iterator
 from time import monotonic
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from collections.abc import AsyncIterable
+from hashlib import sha256
 from typing import Callable
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -17,14 +18,16 @@ from sqlalchemy import and_, func, inspect, or_, select
 from sqlalchemy.orm import Session
 
 from trading_simulator.config.constants import MarketDataSource, OrderSide, OrderStatus, OrderType
-from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
+from trading_simulator.config.settings import ConfigError
+from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine, SIMULATED_RULE_POLICY
 from trading_simulator.core.exchange.lot_size import is_valid_lot
-from trading_simulator.core.exchange.price_limit import resolve_price_band
+from trading_simulator.core.exchange.price_limit import is_within_price_limits, resolve_price_band
 from trading_simulator.core.exchange.session_engine import SessionEngine
+from trading_simulator.core.exchange.tick_size import is_valid_tick
 from trading_simulator.core.exchange.trading_restrictions import is_security_tradable
 from trading_simulator.core.market.liquidity_pool import SharedMarketLiquidityPool
 from trading_simulator.core.market.liquidity_pool import SSIMarketSnapshot
-from trading_simulator.core.market.market_state import MarketState
+from trading_simulator.core.market.market_state import ConfirmedPriceBand, MarketState
 from trading_simulator.core.market.market_state import SessionStatus
 from trading_simulator.core.market.market_watch import MarketWatch
 from trading_simulator.core.trading.matching_engine import MatchingEngine
@@ -36,14 +39,20 @@ from trading_simulator.data.database.models import (
     MarketEventReceipt,
     Order,
     PortfolioPosition,
+    ScopedMarketSnapshotState,
     Security,
     SimulationAccount,
     SimulationSession,
 )
+from trading_simulator.data.database.connection import run_idempotent_transaction
+from trading_simulator.core.portfolio.portfolio_valuation import register_historical_mark_source
+from trading_simulator.data.ingestion.historical_data_loader import SQLiteMarketDataAdapter
 from trading_simulator.data.ingestion.market_data_collector import MarketDataCollector
 from trading_simulator.data.ingestion.market_events import MarketEvent
 from trading_simulator.data.repositories.liquidity_repository import LiquidityRepository
 from trading_simulator.data.repositories.market_snapshot_repository import MarketSnapshotRepository
+from trading_simulator.finance.policies.policy_manager import PolicyManager
+from trading_simulator.services.ledger_posting_service import LedgerPostingService
 from trading_simulator.services.order_dispatch import matching_event_type
 from trading_simulator.services.trading_service import TradingService
 
@@ -82,8 +91,36 @@ class SourceRuntime:
 class SharedRuntime:
     """FastAPI-lifespan runtime, with separate SSI and FAKE state and order books."""
 
-    def __init__(self, session_factory: Callable[[], Session]) -> None:
+    def __init__(
+        self, session_factory: Callable[[], Session], *, read_only: bool = False,
+        vn30: Callable[[date], tuple[str, ...]] | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self.read_only = read_only
+        self._vn30 = vn30
+        self.ssi_connected = False
+        self._ssi_books: dict[
+            str, dict[UUID, tuple[SSIMarketSnapshot, datetime | None, str | None, float]],
+        ] = {}
+        self._ssi_epoch = 0
+        self.historical: SQLiteMarketDataAdapter | None = None
+        self._historical_execution_symbols: frozenset[str] = frozenset()
+        self._historical_config_blocker: str | None = None
+        self.historical_rule_basis: str | None = None
+        self._historical_books: dict[str, dict[UUID, datetime]] = {}
+        # Best bid/ask of the depth view that made a symbol ready, per scope; used as
+        # the slippage reference captured when OMS accepts a historical order.
+        self._historical_top: dict[str, dict[UUID, dict]] = {}
+        # Phương án C: latest accepted 3-level depth per symbol and the estimated
+        # visible quantity queued ahead of each resting order at its own price.
+        self._historical_depth: dict[str, tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]] = {}
+        self._queue_ahead: dict[UUID, int] = {}
+        self._historical_applied_depth: dict[str, dict[UUID, str]] = {}
+        self._historical_replay_fingerprints: dict[str, str] = {}
+        self._historical_status_fields: dict[str, dict[str, tuple[datetime, str]]] = {}
+        self._historical_price_fields: dict[str, dict[str, tuple[int, datetime, int | None, str]]] = {}
+        self._historical_band_conflicts: set[str] = set()
+        self._historical_flag_conflict: datetime | None = None
         self._sources = {
             source: SourceRuntime(source)
             for source in MarketDataSource
@@ -194,6 +231,14 @@ class SharedRuntime:
         """Feed normalized typed events into the shared dispatcher: O(n) time, O(1) collector memory."""
         return await self.market_data_collector.collect_normalized(events, self.events)
 
+    def ssi_symbols(self, at: datetime) -> tuple[str, ...]:
+        if self._vn30 is None:
+            return ()
+        try:
+            return self._vn30(at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date())
+        except (OSError, ValueError):
+            return ()
+
     def for_source(self, source: MarketDataSource | str) -> SourceRuntime:
         try:
             key = source if isinstance(source, MarketDataSource) else MarketDataSource(source.upper())
@@ -224,6 +269,7 @@ class SharedRuntime:
             .where(
                 SimulationSession.status == "ACTIVE",
                 SimulationAccount.is_active.is_(True),
+                PolicyManager.ssi_session_filter(datetime.now(UTC).date()),
             )
         )
         order_symbols = select(Order.symbol).where(
@@ -234,40 +280,102 @@ class SharedRuntime:
             PortfolioPosition.account_id.in_(active_accounts),
             (PortfolioPosition.quantity > 0) | (PortfolioPosition.pending_quantity > 0),
         )
-        symbols_query = order_symbols.union(position_symbols)
-        if session is not None:
-            return tuple(sorted(set(session.scalars(symbols_query).all())))
-        with self._session_factory() as session:
-            return tuple(sorted(set(session.scalars(symbols_query).all())))
+        def read_symbols(database: Session) -> tuple[str, ...]:
+            queries = [position_symbols]
+            return tuple(sorted(database.scalars(order_symbols.union(*queries))))
 
-    def liquidity_pool(self, session: Session, source: MarketDataSource | str) -> SharedMarketLiquidityPool:
-        """Create a session-bound view over the shared persistent source pool."""
+        if session is not None:
+            return read_symbols(session)
+        with self._session_factory() as session:
+            return read_symbols(session)
+
+    def liquidity_pool(
+        self, session: Session, source: MarketDataSource | str, simulation_session_id: UUID,
+    ) -> SharedMarketLiquidityPool:
+        """Share persistent depth only among accounts of the same source and simulation."""
         normalized = source if isinstance(source, MarketDataSource) else MarketDataSource(source.upper())
         return SharedMarketLiquidityPool(
             normalized,
             snapshot_repository=MarketSnapshotRepository(session),
-            liquidity_repository=LiquidityRepository(session),
+            liquidity_repository=LiquidityRepository(session, simulation_session_id, normalized),
         )
 
+    def active_liquidity_sessions(self, source: MarketDataSource, at: datetime) -> Iterator[UUID]:
+        """Yield active simulation IDs in bounded pages without retaining a DB lock."""
+        cursor = None
+        while True:
+            with self._session_factory() as session:
+                ids = tuple(session.scalars(
+                    select(SimulationSession.simulation_session_id)
+                    .where(
+                        SimulationSession.status == "ACTIVE",
+                        PolicyManager.source_session_filter(
+                            at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date(), source.value,
+                        ),
+                        *([SimulationSession.simulation_session_id > cursor] if cursor is not None else []),
+                    )
+                    .order_by(SimulationSession.simulation_session_id)
+                    .limit(512)
+                ))
+            yield from ids
+            if len(ids) < 512:
+                break
+            cursor = ids[-1]
+
     def ssi_snapshot_pipeline(
-        self, session: Session, *, max_age: timedelta
+        self, session: Session, *, simulation_session_id: UUID,
+        max_age: timedelta, receipt_expires_at: float | None = None,
+        received_at: datetime | None = None, timestamp_raw: str | None = None,
     ):
-        """Build the existing strict SSI full-book pipeline with post-commit matching."""
+        """Build the verified SSI depth pipeline with post-commit matching."""
         from trading_simulator.data.ingestion.ssi_snapshot_pipeline import SSISnapshotPipeline
+
+        epoch = self._ssi_epoch
+        receipt_deadline = (
+            receipt_expires_at if receipt_expires_at is not None
+            else monotonic() + min(5.0, max_age.total_seconds())
+        )
+
+        def may_admit() -> bool:
+            return (
+                self.ssi_connected and not self.read_only and self._ssi_epoch == epoch
+                and monotonic() < receipt_deadline
+                and session.scalar(select(SimulationSession.simulation_session_id).where(
+                    SimulationSession.simulation_session_id == simulation_session_id,
+                    SimulationSession.status == "ACTIVE",
+                    PolicyManager.ssi_session_filter(datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()),
+                )) is not None
+            )
+
+        async def publish(snapshot: SSIMarketSnapshot) -> None:
+            if self.ssi_connected and not self.read_only and self._ssi_epoch == epoch and monotonic() < receipt_deadline:
+                await self.accept_validated_ssi_snapshot(
+                    snapshot, simulation_session_id=simulation_session_id, receipt_expires_at=receipt_deadline,
+                    received_at=received_at, timestamp_raw=timestamp_raw,
+                )
 
         return SSISnapshotPipeline(
             session,
-            self.liquidity_pool(session, MarketDataSource.SSI),
+            self.liquidity_pool(session, MarketDataSource.SSI, simulation_session_id),
             max_age=max_age,
-            after_commit=self.accept_validated_ssi_snapshot,
+            after_commit=publish,
+            on_reconciliation=lambda symbol: self.invalidate_liquidity(
+                MarketDataSource.SSI, symbol, simulation_session_id=simulation_session_id,
+            ),
+            may_admit=may_admit,
         )
 
-    async def accept_validated_ssi_snapshot(self, snapshot: SSIMarketSnapshot) -> str:
-        """Enable a symbol only after its existing SSI full-book validator commits."""
+    async def accept_validated_ssi_snapshot(
+        self, snapshot: SSIMarketSnapshot, *, simulation_session_id: UUID, receipt_expires_at: float,
+        received_at: datetime | None = None, timestamp_raw: str | None = None,
+    ) -> str:
+        """Enable a symbol only after its verified SSI depth commits."""
         runtime = self.for_source(MarketDataSource.SSI)
         key = snapshot.symbol.upper()
         event_id = snapshot.source_event_id or ""
         timestamp = snapshot.observed_at.astimezone(UTC)
+        if self.read_only or not self.ssi_connected:
+            return "SSI_EXECUTION_NOT_READY"
         latest_symbol_at = max(
             (
                 runtime.event_watermarks[watermark_key][0]
@@ -281,16 +389,559 @@ class SharedRuntime:
             default=None,
         )
         if latest_symbol_at is not None and timestamp < latest_symbol_at:
-            runtime.liquidity_ready.discard(key)
+            self.invalidate_liquidity(MarketDataSource.SSI, key)
             runtime.market_watch.mark_reconciliation(key)
             return "STALE_RUNTIME_EVENT"
         runtime.event_watermarks[("BOOK", key)] = (timestamp, event_id)
         runtime.liquidity_ready.add(key)
-        return await self.dispatch_after_commit(MarketDataSource.SSI, key)
+        self._ssi_books.setdefault(key, {})[simulation_session_id] = (
+            snapshot, received_at, timestamp_raw, receipt_expires_at,
+        )
+        return await self.dispatch_after_commit(
+            MarketDataSource.SSI, key, simulation_session_id=simulation_session_id,
+        )
 
-    def invalidate_liquidity(self, source: MarketDataSource | str, symbol: str) -> None:
+    def reset_ssi_live_evidence(self) -> None:
+        self._ssi_epoch += 1
+        runtime = self.for_source(MarketDataSource.SSI)
+        runtime.liquidity_ready.clear()
+        runtime.market_state.invalidate_live_status()
+        self._ssi_books.clear()
+
+    def slippage_reference(
+        self, source: MarketDataSource, symbol: str, side: OrderSide, at: datetime,
+        *, simulation_session_id: UUID,
+    ) -> dict | None:
+        if source == MarketDataSource.SQLITE_HISTORICAL:
+            return self._historical_slippage_reference(symbol, side, at, simulation_session_id)
+        if source != MarketDataSource.SSI:
+            return None
+        evidence = self._ssi_evidence(symbol, at, simulation_session_id)
+        if evidence is None:
+            return None
+        snapshot, received_at, timestamp_raw, _ = evidence
+        if received_at is None or not snapshot.observed_at <= received_at <= at:
+            return None
+        levels = snapshot.asks if side == OrderSide.BUY else snapshot.bids
+        prices = [level.price for level in levels if level.price > 0 and level.quantity > 0]
+        if not prices:
+            return None
+        return {
+            "price_vnd": min(prices) if side == OrderSide.BUY else max(prices),
+            "type": "BEST_ASK" if side == OrderSide.BUY else "BEST_BID",
+            "observed_at": snapshot.observed_at.isoformat(),
+            "received_at": received_at.isoformat(),
+            "timestamp_raw": timestamp_raw,
+            "source_event_id": snapshot.source_event_id,
+            "fingerprint": snapshot.fingerprint,
+            "connection_generation": self._ssi_epoch,
+            "sequence": snapshot.sequence,
+            "source": source.value,
+        }
+
+    def _historical_slippage_reference(
+        self, symbol: str, side: OrderSide, at: datetime, simulation_session_id: UUID,
+    ) -> dict | None:
+        """Best Ask (BUY) / Best Bid (SELL) of the fresh confirmed depth at acceptance."""
+        key = symbol.upper()
+        ready_at = self._historical_books.get(key, {}).get(simulation_session_id)
+        top = self._historical_top.get(key, {}).get(simulation_session_id)
+        if ready_at is None or top is None or top["observed_at"] != ready_at:
+            return None
+        if not timedelta(0) <= at - ready_at < timedelta(seconds=5):
+            return None
+        price = top["best_ask"] if side == OrderSide.BUY else top["best_bid"]
+        if not price:
+            return None
+        return {
+            "price_vnd": price,
+            "type": "BEST_ASK" if side == OrderSide.BUY else "BEST_BID",
+            "observed_at": ready_at.isoformat(),
+            "received_at": ready_at.isoformat(),
+            "timestamp_raw": None,
+            "source_event_id": top["row_id"],
+            "fingerprint": top["fingerprint"],
+            "connection_generation": None,
+            "sequence": None,
+            "source": MarketDataSource.SQLITE_HISTORICAL.value,
+        }
+
+    def _ssi_evidence(self, symbol: str, at: datetime, simulation_session_id: UUID | None):
+        books = self._ssi_books.get(symbol.upper(), {})
+        candidates = books.values() if simulation_session_id is None else (books.get(simulation_session_id),)
+        receipt_now = monotonic()
+        return next((book for book in candidates if book is not None
+                     and timedelta(0) <= at - book[0].observed_at < timedelta(seconds=5)
+                     and receipt_now < book[3]), None)
+
+    def matching_blocker(
+        self, source: MarketDataSource | str, symbol: str, *, now: datetime,
+        simulation_session_id: UUID | None = None,
+    ) -> str | None:
+        if self.read_only:
+            return "READ_ONLY_STARTUP"
+        runtime = self.for_source(source)
+        if runtime.source == MarketDataSource.SQLITE_HISTORICAL:
+            if self.historical is None or self.historical.state != "RUNNING":
+                return "HISTORICAL_CLOCK_NOT_RUNNING"
+            key = symbol.upper()
+            observed = self._historical_books.get(key, {}).get(simulation_session_id)
+            if observed is None or not timedelta(0) <= now - observed < timedelta(seconds=5):
+                return "HISTORICAL_FRESH_CONFIRMED_DEPTH_REQUIRED"
+            return None
+        if runtime.source != MarketDataSource.SSI:
+            return None
+        if not self.ssi_connected:
+            return "SSI_STREAM_NOT_CONNECTED"
+        if self._ssi_evidence(symbol, now, simulation_session_id) is None:
+            return "SSI_FRESH_VALIDATED_BOOK_REQUIRED"
+        return None
+
+    def configure_historical(self, adapter: SQLiteMarketDataAdapter) -> None:
+        """Bound matching work to the configured historical date and its known equities."""
+        self.historical = adapter
+        register_historical_mark_source(adapter.marks)
+        symbols = adapter.loader.demo_membership(adapter.trading_date)[0]
+        with self._session_factory() as session:
+            try:
+                rules = ExchangeRuleEngine(session, historical_demo=True).active_rules(
+                    "HOSE", "EQUITY", on_date=adapter.trading_date,
+                )
+            except ConfigError:
+                self._historical_config_blocker = "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE"
+                return
+            if not {"TICK", "BAND", "LOT", "STATUS", "SESSION"}.issubset(rules):
+                self._historical_config_blocker = "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE"
+                return
+            if any((rule.source_reference or "").startswith(f"{SIMULATED_RULE_POLICY}:") for rule in rules.values()):
+                self.historical_rule_basis = SIMULATED_RULE_POLICY
+            self._historical_execution_symbols = frozenset(session.scalars(
+                select(Security.symbol).where(
+                    Security.symbol.in_(symbols), Security.exchange == "HOSE",
+                    Security.security_type == "EQUITY", Security.is_active.is_(True),
+                )
+            ))
+        if self._historical_execution_symbols:
+            adapter.on_matching_event = self.process_historical_matching_event
+            adapter.on_recovered = self.recover_historical_matching
+
+    def historical_order_blocker(
+        self, session: Session, symbol: str, *, now: datetime, simulation_session_id: UUID,
+    ) -> str | None:
+        if self._historical_config_blocker is not None:
+            return self._historical_config_blocker
+        if symbol.upper() not in self._historical_execution_symbols:
+            return "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED"
+        blocker = self.matching_blocker(
+            MarketDataSource.SQLITE_HISTORICAL, symbol, now=now, simulation_session_id=simulation_session_id,
+        )
+        if blocker:
+            return blocker
+        try:
+            self._historical_rules(session, symbol, now)
+        except ConfigError as exc:
+            return str(exc)
+        return None
+
+    def _historical_rules(self, session: Session, symbol: str, at: datetime):
+        runtime = self.for_source(MarketDataSource.SQLITE_HISTORICAL)
+        rule_engine = ExchangeRuleEngine(session, historical_demo=True)
+        day = at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+        security = session.get(Security, symbol)
+        if (
+            security is None or security.exchange != "HOSE" or security.security_type != "EQUITY"
+            or self.historical is None or day != self.historical.trading_date
+            or symbol not in self.historical.loader.demo_membership(day)[0]
+        ):
+            raise ConfigError("HISTORICAL_VN30_DEMO_SECURITY_REQUIRED")
+        rules = rule_engine.active_rules("HOSE", "EQUITY", on_date=day)
+        if not {"TICK", "BAND", "LOT", "STATUS", "SESSION"}.issubset(rules):
+            raise ConfigError("EXCHANGE_RULES_UNAVAILABLE")
+        status = runtime.market_state.security_status(symbol)
+        if status == "HISTORICAL_CONFLICTING_SECURITY_STATUS":
+            raise ConfigError(status)
+        if not is_security_tradable(
+            is_active=security.is_active, security_status=status, rule_value=rules["STATUS"].rule_value,
+            allow_simulated_unconfirmed=True,
+        ):
+            raise ConfigError("HISTORICAL_SECURITY_STATUS_NOT_CONFIRMED")
+        deadline = SessionEngine(rule_engine).matching_deadline(
+            "HOSE", "EQUITY", at=at, observed=runtime.market_state.session("HOSE"),
+        )
+        if deadline is None or self._historical_flag_conflict is not None:
+            raise ConfigError("HISTORICAL_CONTINUOUS_SESSION_NOT_CONFIRMED")
+        lot_rule = {**rules["LOT"].rule_value, "allow_odd_lot": False}
+        if lot_rule.get("lot_size") != 100 or not is_valid_lot(100, lot_rule):
+            raise ConfigError("HISTORICAL_ROUND_LOT_RULE_UNAVAILABLE")
+        observation = runtime.market_state.confirmed_price_band(symbol)
+        if (symbol in self._historical_band_conflicts or observation is None
+                or (status is None and (observation.floor is None or observation.ceiling is None))):
+            raise ConfigError("HISTORICAL_REFERENCE_FLOOR_CEILING_REQUIRED")
+        band = resolve_price_band(rules["BAND"].rule_value, observation, at=at, security_status=status)
+        return rules, band, deadline
+
+    async def process_historical_matching_event(self, event: dict, at: datetime) -> None:
+        """Admit confirmed recorded observations only, in simulated receipt order."""
+        historical = self.historical
+        if self.read_only or historical is None or historical.state != "RUNNING":
+            return
+        if event.get("source") != MarketDataSource.SQLITE_HISTORICAL:
+            return
+        runtime = self.for_source(MarketDataSource.SQLITE_HISTORICAL)
+        kind, symbol = event["event_type"], event.get("symbol")
+        if kind == "MARKET_FLAG":
+            self._apply_historical_flag(runtime.market_state, event, at)
+            return
+        if symbol not in self._historical_execution_symbols:
+            return
+        if kind == "MARKET_MASTER":
+            master = historical.matching_master(event, at)
+            if master is not None:
+                self._apply_historical_master(runtime.market_state, symbol, at, event, master, historical.trading_date)
+            return
+        if kind == "TRADE":
+            await self._process_historical_trade(runtime, historical, event, at)
+            return
+        depth = historical.matching_depth(event, at)
+        if depth is None:
+            # An unverified newer view invalidates readiness without releasing any budget.
+            self._historical_books.pop(symbol, None)
+            self._historical_replay_fingerprints.pop(symbol, None)
+            return
+        fingerprint = sha256(json.dumps(depth, separators=(",", ":")).encode()).hexdigest()
+        if historical.recovery_checkpoint is not None and at <= historical.recovery_checkpoint:
+            # Verify the old view without modifying its durable quantity or readiness.
+            self._historical_replay_fingerprints[symbol] = fingerprint
+            return
+        market = runtime.market_state.session("HOSE")
+        if (market is None or not market.matching_allowed or self._historical_flag_conflict is not None
+                or runtime.market_state.confirmed_price_band(symbol) is None
+                or symbol in self._historical_band_conflicts):
+            self._historical_books.pop(symbol, None)
+            return
+        with self._session_factory() as session:
+            try:
+                rules, band, _ = self._historical_rules(session, symbol, at)
+                valid_prices = all(
+                    is_valid_tick(price, rules["TICK"].rule_value) and is_within_price_limits(price, band)
+                    for side in depth for price, _ in side
+                )
+            except ConfigError:
+                valid_prices = False
+        if not valid_prices:
+            self._historical_books.pop(symbol, None)
+            return
+        self._historical_depth[symbol] = (tuple(depth[0]), tuple(depth[1]))
+        for scope_id in self.active_liquidity_sessions(runtime.source, at):
+            if self._historical_applied_depth.get(symbol, {}).get(scope_id) == fingerprint:
+                continue
+            with self._session_factory() as session:
+                def apply(tx: Session) -> bool:
+                    scope = tx.get(SimulationSession, scope_id)
+                    if scope is None or scope.status != "ACTIVE":
+                        return False
+                    if scope.created_at.replace(tzinfo=scope.created_at.tzinfo or UTC) != historical.opens_at:
+                        return False
+                    return LiquidityRepository(tx, scope_id, runtime.source).apply_visible_depth_snapshot(
+                        symbol=symbol, bids=depth[0], asks=depth[1], observed_at=at,
+                        row_id=event["id"], fingerprint=fingerprint,
+                    )
+                if run_idempotent_transaction(session, apply):
+                    self._historical_applied_depth.setdefault(symbol, {})[scope_id] = fingerprint
+                    self._historical_books.setdefault(symbol, {})[scope_id] = at
+                    self._historical_top.setdefault(symbol, {})[scope_id] = {
+                        "best_bid": depth[0][0][0] if depth[0] else None,
+                        "best_ask": depth[1][0][0] if depth[1] else None,
+                        "observed_at": at, "row_id": event.get("id"), "fingerprint": fingerprint,
+                    }
+                    await self.dispatch_after_commit(
+                        runtime.source, symbol, simulation_session_id=scope_id, historical_at=at,
+                    )
+
+    def forget_order_queue(self, order_id: UUID) -> None:
+        """Drop trade-based queue tracking after cancel or a priority-losing amendment."""
+        self._queue_ahead.pop(order_id, None)
+
+    async def _process_historical_trade(self, runtime, historical, event: dict, at: datetime) -> None:
+        """Phương án C, phần B: a recorded trade can fill resting limit orders.
+
+        BUY limit L is reachable by a trade printed at P <= L (SELL symmetric). When
+        P == L the visible quantity queued ahead at L (from the last quote) is used up
+        first; when the trade is through the limit the queue is considered cleared.
+        Fills are offered as temporary liquidity at the order's own price, rounded
+        down to 100-share lots, then the normal matcher, OMS and ledger run.
+        """
+        symbol = event.get("symbol")
+        try:
+            recorded_at = datetime.fromisoformat(event["ts"])
+            price, quantity = int(event["price"]), int(event["qty"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if recorded_at.utcoffset() is None or recorded_at != at or price <= 0 or quantity <= 0:
+            return
+        if recorded_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date() != historical.trading_date:
+            return
+        market = runtime.market_state.session("HOSE")
+        if (market is None or not market.matching_allowed or self._historical_flag_conflict is not None
+                or runtime.market_state.confirmed_price_band(symbol) is None
+                or symbol in self._historical_band_conflicts):
+            return
+        bids, asks = self._historical_depth.get(symbol, ((), ()))
+        visible_bid = dict(bids)
+        visible_ask = dict(asks)
+        for scope_id in self.active_liquidity_sessions(runtime.source, at):
+            with self._session_factory() as session:
+                rows = session.execute(
+                    select(Order.order_id, Order.side, Order.limit_price, Order.quantity,
+                           Order.executed_quantity, Order.priority_timestamp)
+                    .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+                    .where(
+                        SimulationAccount.simulation_session_id == scope_id,
+                        Order.symbol == symbol,
+                        Order.status.in_(_OPEN_STATES),
+                        Order.order_type == "LIMIT",
+                        Order.priority_timestamp <= at,
+                    )
+                ).all()
+                session.rollback()
+            if not rows:
+                continue
+            grants: dict[tuple[OrderSide, int], int] = {}
+            for side in (OrderSide.BUY, OrderSide.SELL):
+                eligible = [
+                    row for row in rows if row.side == side.value and row.limit_price is not None
+                    and (row.limit_price >= price if side == OrderSide.BUY else row.limit_price <= price)
+                ]
+                eligible.sort(key=lambda row: (
+                    -row.limit_price if side == OrderSide.BUY else row.limit_price, row.priority_timestamp,
+                ))
+                left = quantity
+                same_side_visible = visible_bid if side == OrderSide.BUY else visible_ask
+                for row in eligible:
+                    if left <= 0:
+                        break
+                    if row.limit_price == price:
+                        ahead = self._queue_ahead.get(row.order_id)
+                        if ahead is None:
+                            ahead = int(same_side_visible.get(price, 0))
+                        used = min(ahead, left)
+                        ahead -= used
+                        left -= used
+                        self._queue_ahead[row.order_id] = ahead
+                        if ahead > 0 or left <= 0:
+                            continue
+                    else:
+                        self._queue_ahead[row.order_id] = 0
+                    remaining = row.quantity - row.executed_quantity
+                    fill = (min(remaining, left) // 100) * 100
+                    if fill <= 0:
+                        continue
+                    counter = OrderSide.SELL if side == OrderSide.BUY else OrderSide.BUY
+                    grants[(counter, row.limit_price)] = grants.get((counter, row.limit_price), 0) + fill
+                    left -= fill
+            if not grants:
+                continue
+            with self._session_factory() as session:
+                def grant(tx: Session) -> bool:
+                    scope = tx.get(SimulationSession, scope_id)
+                    if scope is None or scope.status != "ACTIVE":
+                        return False
+                    repository = LiquidityRepository(tx, scope_id, runtime.source)
+                    for (counter, level_price), amount in grants.items():
+                        repository.grant_trade_liquidity(
+                            symbol=symbol, side=counter, price=level_price, quantity=amount, observed_at=at,
+                        )
+                    return True
+                if run_idempotent_transaction(session, grant):
+                    # Matching window for this trade-derived liquidity (same 5 s rule).
+                    self._historical_books.setdefault(symbol, {})[scope_id] = at
+                    await self.dispatch_after_commit(
+                        runtime.source, symbol, simulation_session_id=scope_id, historical_at=at,
+                    )
+
+    def _apply_historical_flag(self, state: MarketState, event: dict, at: datetime) -> None:
+        if event.get("market_code") != "HOSE" or event.get("src") not in {"ssi", "ws", "rest_status"}:
+            return
+        try:
+            recorded_at = datetime.fromisoformat(event["ts"])
+            if recorded_at.utcoffset() is None or recorded_at != at:
+                return
+        except (TypeError, ValueError, KeyError):
+            return
+        flag = event.get("status")
+        phase = "CONTINUOUS" if flag == "LO" else str(flag or "UNKNOWN")
+        previous = state.session("HOSE")
+        if previous is not None and previous.observed_at == at and previous.state != phase:
+            self._historical_flag_conflict = at
+        elif self._historical_flag_conflict is not None and at > self._historical_flag_conflict:
+            self._historical_flag_conflict = None
+        state.update_session(SessionStatus("HOSE", phase, flag == "LO", at))
+        if flag != "LO" or self._historical_flag_conflict is not None:
+            self._historical_books.clear()
+            self._historical_replay_fingerprints.clear()
+
+    def _apply_historical_master(
+        self, state: MarketState, symbol: str, at: datetime, event: dict,
+        master: tuple[dict[str, str], dict[str, int | None]], trading_date: date,
+    ) -> None:
+        statuses, prices = master
+        invalidate = False
+        if statuses:
+            fields = self._historical_status_fields.setdefault(symbol, {})
+            conflict = "HISTORICAL_CONFLICTING_SECURITY_STATUS"
+            for field, value in statuses.items():
+                previous = fields.get(field)
+                if previous is None or at > previous[0]:
+                    fields[field] = at, value
+                elif at == previous[0] and value != previous[1]:
+                    fields[field] = at, conflict
+            values = {value for _, value in fields.values()}
+            status = next(iter(values)) if len(values) == 1 else conflict
+            invalidate = state.security_status(symbol) != status
+            if invalidate:
+                state.update_security_status(symbol, status)
+        if prices:
+            fields = self._historical_price_fields.setdefault(symbol, {})
+            priority = 0 if event.get("src") == "rest_reference" else 1
+            source = event.get("source_reference") or f"archive:{trading_date}:static:{event['id']}"
+            for field, value in prices.items():
+                previous = fields.get(field)
+                if previous is None or (priority, at) > previous[:2]:
+                    fields[field] = priority, at, value, source
+                elif (priority, at) == previous[:2] and value != previous[2]:
+                    fields[field] = priority, at, None, source
+            previous_band = state.confirmed_price_band(symbol)
+            previous_prices = (
+                (previous_band.floor, previous_band.reference_price, previous_band.ceiling)
+                if previous_band is not None else None
+            )
+            floor, reference, ceiling = (
+                fields[key][2] if key in fields else None for key in ("floor_price", "ref_price", "ceiling_price")
+            )
+            was_blocked = symbol in self._historical_band_conflicts
+            if any(entry[2] is None for entry in fields.values()) or (
+                reference is not None and ((floor is not None and floor > reference)
+                                           or (ceiling is not None and ceiling < reference))
+            ):
+                self._historical_band_conflicts.add(symbol)
+                invalidate = True
+            elif reference is not None:
+                self._historical_band_conflicts.discard(symbol)
+                evidence = "|".join(dict.fromkeys(entry[3] for entry in fields.values()))
+                state.update_confirmed_price_band(
+                    symbol, ConfirmedPriceBand(
+                        trading_date, at, reference, evidence, floor, ceiling,
+                    ),
+                    replace_same_time=True, allow_partial=True,
+                )
+                invalidate = invalidate or previous_prices != (floor, reference, ceiling) or was_blocked
+        if invalidate:
+            self._historical_books.pop(symbol, None)
+            self._historical_replay_fingerprints.pop(symbol, None)
+
+    async def recover_historical_matching(self, checkpoint: datetime) -> None:
+        """Resume pending dispatch from matching persisted evidence, with no new grant."""
+        fingerprints = self._historical_replay_fingerprints
+        self._historical_replay_fingerprints = {}
+        if not fingerprints or self.read_only:
+            return
+        source = MarketDataSource.SQLITE_HISTORICAL
+        for scope_id in self.active_liquidity_sessions(source, checkpoint):
+            with self._session_factory() as session:
+                states = session.scalars(
+                    select(ScopedMarketSnapshotState).where(
+                        ScopedMarketSnapshotState.source == source.value,
+                        ScopedMarketSnapshotState.simulation_session_id == scope_id,
+                        ScopedMarketSnapshotState.symbol.in_(fingerprints),
+                        ScopedMarketSnapshotState.last_observed_at > checkpoint - timedelta(seconds=5),
+                        ScopedMarketSnapshotState.last_observed_at <= checkpoint,
+                    )
+                )
+                ready = []
+                for state in states:
+                    if state.last_fingerprint != fingerprints[state.symbol]:
+                        continue
+                    try:
+                        self._historical_rules(session, state.symbol, checkpoint)
+                    except ConfigError:
+                        continue
+                    ready.append((state.symbol, state.last_observed_at.replace(tzinfo=UTC), state.last_fingerprint))
+            for symbol, observed_at, fingerprint in ready:
+                self._historical_books.setdefault(symbol, {})[scope_id] = observed_at
+                self._historical_applied_depth.setdefault(symbol, {})[scope_id] = fingerprint
+                await self.dispatch_after_commit(
+                    source, symbol, simulation_session_id=scope_id, historical_at=checkpoint,
+                )
+
+    def ssi_order_blocker(
+        self, session: Session, symbol: str, *, now: datetime, for_matching: bool = True,
+        simulation_session_id: UUID | None = None,
+    ) -> str | None:
+        """The same per-symbol check protects admission and order dispatch."""
+        if self._vn30 is not None and symbol.upper() not in self.ssi_symbols(now):
+            return "VN30_EFFECTIVE_MEMBERSHIP_UNAVAILABLE"
+        blocker = self.matching_blocker(
+            MarketDataSource.SSI, symbol, now=now, simulation_session_id=simulation_session_id,
+        )
+        if blocker and (for_matching or blocker != "SSI_FRESH_VALIDATED_BOOK_REQUIRED"):
+            return blocker
+        runtime = self.for_source(MarketDataSource.SSI)
+        security = session.get(Security, symbol.upper())
+        if security is None or not security.is_active or security.security_type != "EQUITY":
+            return "SSI_SECURITY_MASTER_UNAVAILABLE"
+        engine = ExchangeRuleEngine(session)
+        local_date = now.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+        rules = engine.active_rules(security.exchange, "EQUITY", on_date=local_date)
+        if not {"TICK", "BAND", "LOT", "STATUS", "SESSION"}.issubset(rules):
+            return "EXCHANGE_RULES_UNAVAILABLE"
+        status = runtime.market_state.security_status(symbol)
+        evidence = runtime.event_watermarks.get(("SECURITY_STATUS", symbol.upper()))
+        market_status = runtime.market_state.session(security.exchange)
+        if blocker and (status is None or market_status is None):
+            return blocker
+        if status is not None and (
+            evidence is None or evidence[0] > now
+            or evidence[0].astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date() != local_date
+        ):
+            return "SSI_SECURITY_STATUS_UNAVAILABLE"
+        if not is_security_tradable(
+            is_active=security.is_active, security_status=status, rule_value=rules["STATUS"].rule_value,
+            allow_simulated_unconfirmed=status is None and blocker is None,
+        ):
+            return "SSI_SECURITY_STATUS_UNAVAILABLE"
+        session_engine = SessionEngine(engine)
+        deadline = session_engine.matching_deadline(
+            security.exchange, "EQUITY", at=now, observed=market_status,
+            allow_schedule_only=blocker is None,
+        )
+        if deadline is None:
+            return "SSI_CONTINUOUS_SESSION_NOT_CONFIRMED"
+        if blocker is None:
+            book = self._ssi_evidence(symbol, now, simulation_session_id)
+            if book is None or session_engine.matching_deadline(
+                security.exchange, "EQUITY", at=book[0].observed_at, observed=None, allow_schedule_only=True,
+            ) != deadline:
+                return "SSI_QUOTE_OUTSIDE_CURRENT_SESSION"
+        try:
+            resolve_price_band(rules["BAND"].rule_value, runtime.market_state.confirmed_price_band(symbol), at=now, security_status=status)
+        except ConfigError:
+            return "SSI_CONFIRMED_PRICE_BAND_REQUIRED"
+        return None
+
+    def invalidate_liquidity(
+        self, source: MarketDataSource | str, symbol: str, *, simulation_session_id: UUID | None = None,
+    ) -> None:
         """Require a new validated book after another market event changes the view."""
-        self.for_source(source).liquidity_ready.discard(symbol.upper())
+        runtime = self.for_source(source)
+        key = symbol.upper()
+        if runtime.source == MarketDataSource.SSI:
+            books = self._ssi_books.get(key)
+            if simulation_session_id is not None and books is not None:
+                books.pop(simulation_session_id, None)
+                if books:
+                    return
+            self._ssi_books.pop(key, None)
+        runtime.liquidity_ready.discard(key)
 
     def invalidate_liquidity_after(
         self, source: MarketDataSource | str, symbol: str, observed_at: datetime
@@ -299,11 +950,14 @@ class SharedRuntime:
         runtime = self.for_source(source)
         book = runtime.event_watermarks.get(("BOOK", symbol.upper()))
         if book is None or observed_at >= book[0]:
-            runtime.liquidity_ready.discard(symbol.upper())
+            self.invalidate_liquidity(source, symbol)
 
     def invalidate_all_liquidity(self, source: MarketDataSource | str) -> None:
         """Fail closed for a source when its observed trading session changes."""
-        self.for_source(source).liquidity_ready.clear()
+        runtime = self.for_source(source)
+        runtime.liquidity_ready.clear()
+        if runtime.source == MarketDataSource.SSI:
+            self._ssi_books.clear()
 
     def restore_market_state(self) -> int:
         """Restore latest explicit status per source/exchange but require a fresh open event."""
@@ -348,67 +1002,6 @@ class SharedRuntime:
                 restored += 1
         return restored
 
-    async def resume_pending_trades(self, source: MarketDataSource | str, exchange: str) -> int:
-        """Resume durable trade receipts when a fresh compatible session status arrives."""
-        from trading_simulator.data.ingestion.market_events import TradeEvent
-
-        runtime = self.for_source(source)
-        if runtime.source == MarketDataSource.SSI:
-            return 0
-        resumed = 0
-        cursor_at: datetime | None = None
-        cursor_id: UUID | None = None
-        with self._session_factory() as session:
-            while True:
-                statement = (
-                    select(MarketEventReceipt)
-                    .join(Security, Security.symbol == MarketEventReceipt.scope_key)
-                    .where(
-                        MarketEventReceipt.source == runtime.source.value,
-                        MarketEventReceipt.event_type == "TRADE",
-                        MarketEventReceipt.status == "PENDING",
-                        Security.exchange == exchange.upper(),
-                        *(
-                            [
-                                or_(
-                                    MarketEventReceipt.observed_at > cursor_at,
-                                    and_(
-                                        MarketEventReceipt.observed_at == cursor_at,
-                                        MarketEventReceipt.receipt_id > cursor_id,
-                                    ),
-                                )
-                            ]
-                            if cursor_at is not None and cursor_id is not None
-                            else []
-                        ),
-                    )
-                    .order_by(MarketEventReceipt.observed_at, MarketEventReceipt.receipt_id)
-                    .limit(512)
-                )
-                rows = list(session.scalars(statement))
-                if not rows:
-                    break
-                cursor_at = rows[-1].observed_at
-                cursor_id = rows[-1].receipt_id
-                events = [
-                    TradeEvent(
-                        source=row.source,
-                        symbol=row.scope_key,
-                        source_event_id=row.source_event_id,
-                        observed_at=(row.observed_at.replace(tzinfo=UTC) if row.observed_at.tzinfo is None else row.observed_at),
-                        price=Decimal(row.payload["price"]),
-                        quantity=int(row.payload["quantity"]),
-                    )
-                    for row in rows
-                ]
-                session.commit()
-                for event in events:
-                    await self.events.dispatch(event)
-                    resumed += 1
-                if len(rows) < 512:
-                    break
-        return resumed
-
     async def recover_pending_orders(self, *, batch_size: int = 512) -> int:
         """Restore durable pending orders in bounded pages after process restart."""
         if not 1 <= batch_size <= 512:
@@ -451,19 +1044,56 @@ class SharedRuntime:
                         break
         return restored
 
-    async def dispatch_symbol(self, source: MarketDataSource | str, symbol: str) -> str:
+    async def dispatch_symbol(
+        self, source: MarketDataSource | str, symbol: str, *, simulation_session_id: UUID | None = None,
+        historical_at: datetime | None = None,
+    ) -> str:
         """Resume a symbol's bounded outbox stream through the existing matcher."""
         runtime = self.for_source(source)
-        if runtime.source == MarketDataSource.SSI:
-            return "BLOCKED_SSI_VISIBLE_DEPTH_OBSERVED_SESSION_SECURITY_STATUS_AND_UPDATE_SEMANTICS_REQUIRED"
+        historical = runtime.source == MarketDataSource.SQLITE_HISTORICAL
+        if historical and self.historical is None:
+            return "HISTORICAL_CLOCK_NOT_AVAILABLE"
+
+        def clock() -> datetime:
+            if historical:
+                return historical_at if historical_at is not None else self.historical.now()
+            return datetime.now(UTC)
+
         normalized_symbol = symbol.strip().upper()
         if not normalized_symbol:
             return "INVALID_SYMBOL"
+        if simulation_session_id is None:
+            blocker = self.matching_blocker(source, normalized_symbol, now=clock())
+            if blocker:
+                return blocker
+            session_ids = (
+                tuple(self._ssi_books.get(normalized_symbol, {})) if runtime.source == MarketDataSource.SSI
+                else self.active_liquidity_sessions(runtime.source, clock())
+            )
+            result = "DEFERRED_NO_ACTIVE_SESSION"
+            for scope_id in session_ids:
+                result = await self.dispatch_symbol(
+                    source, normalized_symbol, simulation_session_id=scope_id, historical_at=historical_at,
+                )
+            return result
         async with runtime.symbol_lock(normalized_symbol):
+            dispatch_at = clock()
+            blocker = self.matching_blocker(
+                source, normalized_symbol, now=dispatch_at, simulation_session_id=simulation_session_id,
+            )
+            if blocker:
+                return blocker
             first_by_side: dict[OrderSide, UUID] = {}
+            oms = OrderManagementSystem()
             cursor: UUID | None = None
             event_type = matching_event_type(runtime.source, normalized_symbol)
             with self._session_factory() as session:
+                if runtime.source == MarketDataSource.SSI:
+                    blocker = self.ssi_order_blocker(
+                        session, normalized_symbol, now=dispatch_at, simulation_session_id=simulation_session_id,
+                    )
+                    if blocker:
+                        return blocker
                 while True:
                     statement = (
                         select(EventOutbox, Order, SimulationSession.status, SimulationAccount.is_active)
@@ -478,6 +1108,11 @@ class SharedRuntime:
                             EventOutbox.aggregate_type == "ORDER",
                             EventOutbox.event_type == event_type,
                             EventOutbox.published_at.is_(None),
+                            SimulationAccount.simulation_session_id == simulation_session_id,
+                            Order.priority_timestamp <= dispatch_at,
+                            PolicyManager.source_session_filter(
+                                dispatch_at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date(), runtime.source.value,
+                            ),
                             *([EventOutbox.event_id > cursor] if cursor is not None else []),
                         )
                         .order_by(EventOutbox.event_id)
@@ -489,96 +1124,123 @@ class SharedRuntime:
                     for outbox, order, session_status, account_is_active in rows:
                         cursor = outbox.event_id
                         if order.status in _TERMINAL_STATES or session_status != "ACTIVE" or not account_is_active:
-                            outbox.published_at = datetime.now(UTC)
+                            outbox.published_at = dispatch_at
                             runtime.oms.discard_order(order.order_id)
                             continue
                         if order.status not in _OPEN_STATES:
                             continue
-                        managed = runtime.oms.restore_order(_managed_order(order))
+                        managed = oms.restore_order(_managed_order(order))
                         first_by_side.setdefault(managed.side, managed.order_id)
                     session.commit()
                     if len(rows) < 512:
                         break
 
-                if normalized_symbol not in runtime.liquidity_ready:
-                    return "DEFERRED_NO_VALIDATED_LIQUIDITY"
-                security = session.get(Security, normalized_symbol)
-                if security is None:
-                    return "DEFERRED_SECURITY_NOT_FOUND"
-                if security.security_type.upper() != "EQUITY":
-                    return "DEFERRED_UNSUPPORTED_SECURITY_TYPE"
-                market_status = runtime.market_state.session(security.exchange)
-                now = datetime.now(UTC)
-                rule_engine = ExchangeRuleEngine(session)
-                deadline = SessionEngine(rule_engine).matching_deadline(
-                    security.exchange, security.security_type, at=now, observed=market_status,
-                )
-                if deadline is None:
-                    return "DEFERRED_NON_CONTINUOUS"
-                active_rules = rule_engine.active_rules(
-                    security.exchange,
-                    security.security_type,
-                    on_date=now.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date(),
-                )
-                if not {"TICK", "BAND", "LOT", "STATUS"}.issubset(active_rules):
-                    return "DEFERRED_EXCHANGE_RULES"
-                security_status = runtime.market_state.security_status(normalized_symbol)
-                if not is_security_tradable(
-                    is_active=security.is_active, security_status=security_status,
-                    rule_value=active_rules["STATUS"].rule_value,
-                ):
-                    return "DEFERRED_SECURITY_STATUS"
-                lot_rule = {**active_rules["LOT"].rule_value, "allow_odd_lot": False}
-                lot_size = lot_rule.get("lot_size")
-                if type(lot_size) is not int or not is_valid_lot(lot_size, lot_rule):
-                    return "DEFERRED_EXCHANGE_RULES"
-                band = resolve_price_band(
-                    active_rules["BAND"].rule_value,
-                    runtime.market_state.confirmed_price_band(normalized_symbol),
-                    at=now, security_status=security_status, allow_configured_limits=True,
-                )
+                if not first_by_side:
+                    return "DEFERRED_NO_OPEN_ORDERS"
+                now = clock()
+                if historical:
+                    blocker = self.matching_blocker(source, normalized_symbol, now=now, simulation_session_id=simulation_session_id)
+                    if blocker:
+                        return blocker
+                    try:
+                        active_rules, band, deadline = self._historical_rules(session, normalized_symbol, now)
+                    except ConfigError as exc:
+                        return str(exc)
+                    exchange, lot_size = "HOSE", 100
+                    deadline = min(
+                        deadline, self._historical_books[normalized_symbol][simulation_session_id] + timedelta(seconds=5),
+                    )
+                else:
+                    if normalized_symbol not in runtime.liquidity_ready:
+                        return "DEFERRED_NO_VALIDATED_LIQUIDITY"
+                    security = session.get(Security, normalized_symbol)
+                    if security is None or security.security_type.upper() != "EQUITY":
+                        return "DEFERRED_UNSUPPORTED_SECURITY"
+                    exchange = security.exchange
+                    rule_engine = ExchangeRuleEngine(session)
+                    deadline = SessionEngine(rule_engine).matching_deadline(
+                        exchange, security.security_type, at=now, observed=runtime.market_state.session(exchange),
+                        allow_schedule_only=runtime.source == MarketDataSource.SSI,
+                    )
+                    if deadline is None:
+                        return "DEFERRED_NON_CONTINUOUS"
+                    if runtime.source == MarketDataSource.SSI:
+                        book = self._ssi_evidence(normalized_symbol, now, simulation_session_id)
+                        if book is None:
+                            return "SSI_FRESH_VALIDATED_BOOK_REQUIRED"
+                        deadline = min(deadline, book[0].observed_at + timedelta(seconds=5))
+                    active_rules = rule_engine.active_rules(
+                        exchange, security.security_type, on_date=now.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date(),
+                    )
+                    if not {"TICK", "BAND", "LOT", "STATUS"}.issubset(active_rules):
+                        return "DEFERRED_EXCHANGE_RULES"
+                    security_status = runtime.market_state.security_status(normalized_symbol)
+                    if not is_security_tradable(
+                        is_active=security.is_active, security_status=security_status,
+                        rule_value=active_rules["STATUS"].rule_value,
+                        allow_simulated_unconfirmed=runtime.source == MarketDataSource.SSI,
+                    ):
+                        return "DEFERRED_SECURITY_STATUS"
+                    lot_rule = {**active_rules["LOT"].rule_value, "allow_odd_lot": False}
+                    lot_size = lot_rule.get("lot_size")
+                    if type(lot_size) is not int or not is_valid_lot(lot_size, lot_rule):
+                        return "DEFERRED_EXCHANGE_RULES"
+                    band = resolve_price_band(
+                        active_rules["BAND"].rule_value, runtime.market_state.confirmed_price_band(normalized_symbol),
+                        at=now, security_status=security_status, allow_configured_limits=runtime.source == MarketDataSource.FAKE,
+                    )
                 # Finish read-side work before ExecutionRecorder starts its own transaction.
                 session.commit()
-                liquidity = self.liquidity_pool(session, runtime.source)
+                liquidity = self.liquidity_pool(session, runtime.source, simulation_session_id)
                 terminal = TradingTerminal(
-                    oms=runtime.oms,
-                    matcher=runtime.matcher,
+                    oms=oms,
                     validator=OrderValidator(ExchangeRuleEngine(session)),
                     source=runtime.source,
                 )
-                trader = TradingService(session, terminal)
+                trader = TradingService(session, terminal, posting_service=LedgerPostingService(session, clock=clock))
                 for side in (OrderSide.BUY, OrderSide.SELL):
                     order_id = first_by_side.get(side)
                     if order_id is None:
                         continue
-                    managed = runtime.oms.get_order(order_id)
+                    managed = oms.get_order(order_id)
                     if managed is None or managed.status.value not in _OPEN_STATES:
                         continue
                     await trader.match_order(
                         order_id,
-                        exchange=security.exchange,
+                        exchange=exchange,
                         liquidity=liquidity,
                         market_state=runtime.market_state,
                         tick_rule=active_rules["TICK"].rule_value,
                         band_rule=band,
                         matching_until=deadline,
                         lot_size=lot_size,
+                        clock=clock,
+                        ssi_book_eligible=(
+                            lambda at: self.matching_blocker(
+                                runtime.source, normalized_symbol, now=at, simulation_session_id=simulation_session_id,
+                            ) is None
+                        ) if runtime.source != MarketDataSource.FAKE else None,
                     )
                 return "DISPATCHED"
 
     async def dispatch_after_commit(
-        self, source: MarketDataSource | str, symbol: str
+        self, source: MarketDataSource | str, symbol: str, *, simulation_session_id: UUID | None = None,
+        historical_at: datetime | None = None,
     ) -> str:
         """Attempt matching after durable commit; failures leave the outbox pending."""
         try:
-            return await self.dispatch_symbol(source, symbol)
+            return await self.dispatch_symbol(
+                source, symbol, simulation_session_id=simulation_session_id, historical_at=historical_at,
+            )
         except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Matching dispatch failed for %s; outbox kept pending", symbol)
             return "PENDING_RETRY"
 
     async def dispatch_exchange(self, source: MarketDataSource | str, exchange: str) -> int:
         """Resume pending symbols for one exchange in indexed pages of at most 512."""
         runtime = self.for_source(source)
-        if runtime.source == MarketDataSource.SSI:
+        if self.read_only or (runtime.source == MarketDataSource.SSI and not runtime.liquidity_ready):
             return 0
         cursor: UUID | None = None
         dispatched = 0

@@ -1,4 +1,4 @@
-"""Portfolio page backed by Analytics and risk read endpoints that already exist."""
+"""Portfolio balances, positions, reservations, settlements and NAV history."""
 
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -27,11 +27,22 @@ from trading_simulator.app.frontend_common import (
 )
 
 
+def simulation_day_window() -> tuple[date, date]:
+    """Default period: around the simulated trading day (historical) or the last 30 days."""
+    market = st.session_state.get("frontend_market_sessions") or {}
+    try:
+        day = date.fromisoformat(str(market.get("trading_date")))
+    except ValueError:
+        today = business_today()
+        return today - timedelta(days=30), today
+    return day - timedelta(days=7), day + timedelta(days=7)
+
+
 def render() -> None:
     client: BackendClient = st.session_state["_frontend_api_client"]
     render_page_intro(
         "Portfolio",
-        "Theo dõi tài sản, NAV, nghĩa vụ thanh toán và cảnh báo rủi ro của phiên mô phỏng.",
+        "Tiền, sức mua, chứng khoán, giá vốn, NAV, lãi/lỗ chưa thực hiện và nghĩa vụ thanh toán T+2 của tài khoản cơ sở.",
     )
 
     status, session_id, account_id, scope_verified = selected_scope()
@@ -43,21 +54,16 @@ def render() -> None:
         section_title("Số dư, NAV và vị thế hiện tại", "wallet")
         _render_current_portfolio(client, session_id, account_id)
 
-    today = business_today()
+    default_start, default_end = simulation_day_window()
     with card("pf_nav"):
-        section_title("Hiệu quả NAV theo kỳ", "analytics")
+        section_title("NAV theo kỳ", "analytics")
         start_col, end_col, load_col, next_col = st.columns([1, 1, 0.8, 0.8], vertical_alignment="bottom")
         start_date = start_col.date_input(
-            "Từ ngày",
-            value=st.session_state.get("portfolio_start_date", today - timedelta(days=30)),
-            key="portfolio_start_date",
+            "Từ ngày", value=st.session_state.get("portfolio_start_date", default_start), key="portfolio_start_date",
         )
         end_date = end_col.date_input(
-            "Đến ngày",
-            value=st.session_state.get("portfolio_end_date", today),
-            key="portfolio_end_date",
+            "Đến ngày", value=st.session_state.get("portfolio_end_date", default_end), key="portfolio_end_date",
         )
-
         signature = _signature(session_id, account_id, start_date, end_date)
         has_current_cursor = (
             bool(st.session_state.get("portfolio_next_cursor"))
@@ -65,31 +71,14 @@ def render() -> None:
         )
         load_clicked = load_col.button("Tải NAV snapshot", type="primary", key="portfolio_load", use_container_width=True)
         next_clicked = next_col.button(
-            "Trang snapshot tiếp",
-            disabled=not has_current_cursor,
-            key="portfolio_next",
-            use_container_width=True,
+            "Trang snapshot tiếp", disabled=not has_current_cursor, key="portfolio_next", use_container_width=True,
         )
         if load_clicked or st.session_state.get("portfolio_signature") != signature:
             st.session_state["portfolio_cursor"] = None
-            _load_snapshot_page(
-                client,
-                session_id,
-                account_id,
-                start_date,
-                end_date,
-                cursor=None,
-            )
+            _load_snapshot_page(client, session_id, account_id, start_date, end_date, cursor=None)
         elif next_clicked:
             cursor = st.session_state.get("portfolio_next_cursor")
-            _load_snapshot_page(
-                client,
-                session_id,
-                account_id,
-                start_date,
-                end_date,
-                cursor=cursor,
-            )
+            _load_snapshot_page(client, session_id, account_id, start_date, end_date, cursor=cursor)
 
         result = st.session_state.get("portfolio_result")
         if st.session_state.get("portfolio_signature") != signature:
@@ -107,75 +96,23 @@ def render() -> None:
             with right_chart, card("pf_chart_alloc"):
                 section_title("Phân bổ tài sản", "pie")
                 _render_chart("Phân bổ tài sản", visuals.get("asset_allocation"), "allocation")
-            _render_snapshot_table(result.data.get("snapshots"))
-            st.caption(f"Lần tải gần nhất: {vi_timestamp(st.session_state.get('portfolio_fetched_at'))} · page snapshot hiện tại.")
+            with st.expander("Lịch sử snapshot NAV", expanded=False):
+                _render_snapshot_table(result.data.get("snapshots"))
+            st.caption(f"Cập nhật lúc {vi_timestamp(st.session_state.get('portfolio_fetched_at'))}.")
             if result.data.get("next_cursor"):
-                st.caption("Có trang NAV tiếp theo. Beginning/Ending NAV và metric của API vẫn thuộc toàn khoảng.")
+                st.caption("Còn mốc NAV ở trang tiếp theo. Các chỉ tiêu bao quát toàn bộ kỳ.")
         else:
             render_unavailable("Chưa tải NAV snapshot.")
 
     power_col, settle_col = st.columns(2, gap="medium")
     with power_col, card("pf_power"):
-        section_title("Sức mua và tài sản giữ chỗ", "coins")
+        section_title("Sức mua và giữ chỗ", "coins")
         _render_buying_power_and_reservations(client, session_id, account_id)
     with settle_col, card("pf_settlement"):
-        section_title("Nghĩa vụ thanh toán", "clock")
+        section_title("Nghĩa vụ thanh toán T+2", "clock")
+        if st.session_state.get("frontend_market_capabilities", {}).get("runtime_mode") == "READ_ONLY_STARTUP":
+            st.caption("Chế độ xem hiển thị nghĩa vụ đã ghi nhận. Thanh toán tự động đang tạm dừng.")
         _render_settlement_obligations(client, session_id, account_id)
-
-    with card("pf_risk"):
-        section_title("Ký quỹ và rủi ro", "shield")
-        if scope_verified:
-            if st.button("Làm mới cảnh báo", key="portfolio_load_margin") or st.session_state.get("portfolio_margin_account") != account_id:
-                st.session_state["portfolio_margin_result"] = client.get(
-                    f"/risk/accounts/{account_id}/margin",
-                    params={"session_id": session_id},
-                )
-                st.session_state["portfolio_margin_account"] = account_id
-                st.session_state["portfolio_margin_fetched_at"] = datetime.now(UTC).isoformat()
-            if st.session_state.get("portfolio_margin_account") == account_id:
-                _render_margin_warning(st.session_state.get("portfolio_margin_result"))
-            else:
-                render_unavailable("Nhấn Tải Margin Warning để đọc account hiện tại.")
-        else:
-            render_unavailable(
-                "Margin Warning cần session/account đã nạp và được xác nhận ở sidebar.",
-                blocked=True,
-            )
-        _render_margin_scenarios(client, session_id, account_id, scope_verified)
-
-    with card("pf_corporate"):
-        section_title("Sự kiện doanh nghiệp", "calendar")
-        st.info("Cổ tức, quyền mua và điều chỉnh cổ phiếu tạm thời chưa khả dụng.")
-        render_empty_table(["Mã", "Sự kiện", "Ngày giao dịch không hưởng quyền", "Ngày thực hiện", "Trạng thái"])
-
-
-def _render_margin_scenarios(client: BackendClient, session_id: str, account_id: str, scope_verified: bool) -> None:
-    with st.expander("Minh họa ảnh hưởng khi giá giảm", expanded=False):
-        current = st.session_state.get("portfolio_margin_result")
-        ready = scope_verified and isinstance(current, ApiResponse) and current.ok
-        with st.form("portfolio_margin_scenarios"):
-            declines = st.text_input("Các mức giảm giá (%)", placeholder="Nhập các mức cần minh họa, ngăn cách bằng dấu chấm phẩy")
-            submitted = st.form_submit_button("Xem minh họa", disabled=not ready)
-        if not ready:
-            st.caption("Cần tài khoản margin phù hợp và dữ liệu định giá đầy đủ để minh họa.")
-        if submitted:
-            from trading_simulator.app.frontend_common import parse_decimal_text
-            try:
-                values = [str(parse_decimal_text(item.strip())) for item in declines.split(";") if item.strip()]
-                if not 1 <= len(values) <= 10:
-                    raise ValueError("Chọn từ một đến mười mức giảm.")
-            except ValueError:
-                st.warning("Nhập từ một đến mười mức giảm giá hợp lệ.")
-            else:
-                result = client.post(f"/risk/accounts/{account_id}/margin/scenarios", params={"session_id": session_id}, json_body={"declines_percent": values})
-                if not result.ok:
-                    render_api_response_error(result)
-                else:
-                    st.dataframe(pd.DataFrame([
-                        {"Giảm giá (%)": row.get("decline_percent"), "Giá trị trước": format_vi_integer(row.get("market_value_before_vnd")), "Giá trị sau": format_vi_integer(row.get("market_value_after_vnd")), "Tỷ lệ ký quỹ": format_vi_decimal(row.get("margin_ratio"))}
-                        for row in result.data
-                    ]), hide_index=True, use_container_width=True)
-
 
 
 def _render_current_portfolio(client: BackendClient, session_id: str, account_id: str) -> None:
@@ -205,10 +142,10 @@ def _render_current_portfolio(client: BackendClient, session_id: str, account_id
     cash = data.get("cash") or {}
     valuation = data.get("valuation") or {}
     first, second, third, fourth = st.columns(4)
-    first.metric("Cash Balance", format_vi_integer(cash.get("balance_vnd"), suffix=" VND"))
-    second.metric("Cash khả dụng", format_vi_integer(cash.get("available_cash_vnd"), suffix=" VND"))
+    first.metric("Tiền mặt", format_vi_integer(cash.get("balance_vnd"), suffix=" VND"))
+    second.metric("Tiền khả dụng", format_vi_integer(cash.get("available_cash_vnd"), suffix=" VND"))
     third.metric("NAV", format_vi_integer(valuation.get("nav_vnd"), suffix=" VND"))
-    fourth.metric("Nợ margin", format_vi_integer(cash.get("margin_debt_vnd"), suffix=" VND"))
+    fourth.metric("Giá trị chứng khoán", format_vi_integer(valuation.get("securities_vnd"), suffix=" VND"))
     if valuation.get("data_status") != "AVAILABLE":
         render_unavailable(str(valuation.get("reason") or "PORTFOLIO_VALUATION_NOT_AVAILABLE"))
     positions = data.get("positions") or []
@@ -222,10 +159,10 @@ def _render_current_portfolio(client: BackendClient, session_id: str, account_id
                         "Chờ giao": format_vi_integer(row.get("pending_quantity")),
                         "Giữ chỗ": format_vi_integer(row.get("reserved_quantity")),
                         "Chờ nhận": format_vi_integer(row.get("pending_delivery_quantity")),
-                        "Giá vốn bình quân (API)": format_vi_decimal(row.get("average_cost")),
-                        "Giá đánh dấu (API)": format_vi_integer(row.get("mark_price_vnd")),
-                        "Giá trị thị trường (API)": format_vi_integer(row.get("market_value_vnd")),
-                        "P&L": "Chưa có dữ liệu",
+                        "Giá vốn bình quân": format_vi_decimal(row.get("average_cost")),
+                        "Giá định giá": format_vi_integer(row.get("mark_price_vnd")),
+                        "Giá trị thị trường": format_vi_integer(row.get("market_value_vnd")),
+                        "P&L chưa thực hiện": format_vi_integer(row.get("unrealized_pnl_vnd"), suffix=" VND"),
                         "Cập nhật giá": vi_timestamp(row.get("quote_observed_at")),
                     }
                     for row in positions
@@ -283,17 +220,16 @@ def _render_buying_power_and_reservations(
         return
     if not result.ok or not isinstance(result.data, dict):
         render_api_response_error(result, title="Sức mua")
-        for column, label in zip(st.columns(3), ("Tiền khả dụng", "Sức mua margin", "Tổng sức mua")):
+        for column, label in zip(st.columns(2), ("Tiền khả dụng", "Tổng sức mua")):
             column.metric(label, "—")
-        render_empty_table(["Mã", "Tiền giữ chỗ", "Chứng khoán giữ chỗ", "Phí dự kiến"])
+        render_empty_table(["Mã", "Tiền giữ chỗ", "Chứng khoán giữ chỗ"])
         return
     data = result.data
     power = data.get("buying_power") or {}
     if power.get("data_status") == "AVAILABLE":
-        first, second, third = st.columns(3)
+        first, second = st.columns(2)
         first.metric("Tiền khả dụng", format_vi_integer(power.get("available_cash_vnd"), suffix=" VND"))
-        second.metric("Buying Power margin", format_vi_integer(power.get("available_margin_vnd"), suffix=" VND"))
-        third.metric("Tổng Buying Power", format_vi_integer(power.get("total_vnd"), suffix=" VND"))
+        second.metric("Tổng sức mua", format_vi_integer(power.get("total_vnd"), suffix=" VND"))
     else:
         render_unavailable(str(power.get("reason") or "BUYING_POWER_INPUTS_UNAVAILABLE"))
     rows = data.get("reservations") or []
@@ -306,9 +242,7 @@ def _render_buying_power_and_reservations(
                         "Mã": row.get("symbol"),
                         "Chiều": row.get("side"),
                         "Tiền giữ": format_vi_integer(row.get("reserved_cash_vnd"), suffix=" VND"),
-                        "Margin giữ": format_vi_integer(row.get("reserved_margin_vnd"), suffix=" VND"),
                         "CK giữ": format_vi_integer(row.get("reserved_securities_quantity")),
-                        "Phí dự kiến": format_vi_integer(row.get("fee_reserved_vnd"), suffix=" VND"),
                         "Còn lại": format_vi_integer(row.get("remaining_quantity")),
                         "Trạng thái": display_status(row.get("status")),
                     }
@@ -320,7 +254,7 @@ def _render_buying_power_and_reservations(
             use_container_width=True,
         )
     else:
-        render_empty_table(["Mã", "Khối lượng còn lại", "Tiền giữ chỗ", "Chứng khoán giữ chỗ", "Phí dự kiến"], "Chưa có tài sản giữ chỗ trong trang này.")
+        render_empty_table(["Mã", "Khối lượng còn lại", "Tiền giữ chỗ", "Chứng khoán giữ chỗ"], "Chưa có tài sản giữ chỗ trong trang này.")
     if data.get("next_offset") is not None and st.button(
         "Tải trang reservation tiếp", key="portfolio_reservations_next"
     ):
@@ -416,9 +350,12 @@ def _load_snapshot_page(
         return
     if cursor:
         params["cursor"] = cursor
+        previous = st.session_state.get("portfolio_result")
+        if isinstance(previous, ApiResponse) and previous.ok and isinstance(previous.data, dict):
+            params["period_end"] = previous.data["period_end"]
     result = client.get(
         f"/analytics/sessions/{session_id}/accounts/{account_id}/performance",
-        params=params,
+        params={**params, "include_execution": "false"},
     )
     st.session_state["portfolio_result"] = result
     st.session_state["portfolio_signature"] = _signature(
@@ -457,7 +394,7 @@ def _render_nav_summary(data: dict[str, Any]) -> None:
         f"Beginning: {vi_timestamp(data.get('beginning_snapshot_at'))} · "
         f"Ending: {vi_timestamp(data.get('ending_snapshot_at'))}"
     )
-    issues = data.get("data_issues") or []
+    issues = [item for item in (data.get("data_issues") or []) if item not in {"STALE_NOT_EVALUATED", "TIME_GAPS_NOT_EVALUATED"}]
     if issues:
         st.warning("Một phần dữ liệu chưa đủ điều kiện để tính toán.")
     _render_mdd(data)
@@ -500,31 +437,6 @@ def _render_snapshot_table(snapshots: object) -> None:
         )
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-
-
-def _render_margin_warning(result: object) -> None:
-    if not isinstance(result, ApiResponse):
-        render_unavailable("Chưa tải Margin Warning.")
-        return
-    if not result.ok:
-        render_api_response_error(result, title="Margin Warning unavailable")
-        return
-    data = result.data
-    if not isinstance(data, dict):
-        render_unavailable("Margin response không đúng schema hiện tại.")
-        return
-    a, b, c = st.columns(3)
-    a.metric("Margin Ratio (API)", format_vi_decimal(data.get("ratio")))
-    b.metric("Trạng thái rủi ro", display_status(data.get("status")))
-    c.metric("Cảnh báo", display_status(data.get("warning_status")))
-    st.info(str(data.get("explanation") or "Không có nội dung giải thích từ API."))
-    st.caption(
-        f"Policy version: {data.get('policy_version', '—')} · "
-        f"Thresholds theo policy: maintenance {format_vi_decimal(data.get('maintenance_threshold'))}, "
-        f"education {format_vi_decimal(data.get('force_sell_education_threshold'))}"
-    )
-    st.caption("Cảnh báo chỉ phục vụ học tập. Chức năng bán cưỡng chế chưa được bật.")
-
 
 
 def _signature(session_id: str, account_id: str, start: date, end: date) -> tuple[str, str, date, date]:

@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping
 import re
 from typing import Annotated
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
@@ -15,6 +16,9 @@ from trading_simulator.config.settings import ConfigError, Settings, get_setting
 from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
 from trading_simulator.core.exchange.session_engine import SessionEngine
 from trading_simulator.data.database.connection import get_db
+from trading_simulator.data.ingestion.historical_data_loader import (
+    HISTORICAL_LIQUIDITY_POLICY, HISTORICAL_QUOTE_UNIT_BASIS, HISTORICAL_SOURCE, INDEX_CODES,
+)
 from trading_simulator.data.repositories.market_repository import (
     MarketDataUnavailable,
     MarketRepository,
@@ -27,6 +31,21 @@ DatabaseSession = Annotated[Session, Depends(get_db)]
 RuntimeSettings = Annotated[Settings, Depends(get_settings)]
 
 
+def _historical(request: Request):
+    return getattr(request.app.state, "historical_adapter", None)
+
+
+def _live_symbols(request: Request) -> tuple[str, ...]:
+    return request.app.state.shared_runtime.ssi_symbols(datetime.now(UTC))
+
+
+def _require_vn30_symbol(request: Request, symbol: str) -> None:
+    allowed = _live_symbols(request)
+    if symbol.upper() not in allowed:
+        reason = "SYMBOL_OUTSIDE_VN30" if allowed else "VN30_EFFECTIVE_MEMBERSHIP_UNAVAILABLE"
+        raise HTTPException(status_code=404, detail={"status": "UNAVAILABLE", "reason": reason})
+
+
 @router.get("/quotes")
 async def list_quotes(
     request: Request,
@@ -34,7 +53,6 @@ async def list_quotes(
     settings: RuntimeSettings,
     symbols: str | None = None,
     exchange: str | None = None,
-    sector_code: str | None = None,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[dict[str, object]]:
@@ -45,15 +63,26 @@ async def list_quotes(
         if symbols is not None
         else None
     )
+    historical = _historical(request)
+    if historical is not None:
+        return historical.quotes(requested_symbols)[offset:offset + limit] if exchange in (None, "HOSE") else []
+    if settings.market_data_source == "SSI":
+        allowed = _live_symbols(request)
+        if exchange not in (None, "HOSE") or not allowed:
+            return []
+        requested_symbols = [
+            symbol for symbol in allowed if requested_symbols is None or symbol in requested_symbols
+        ]
+        if not requested_symbols:
+            return []
     if settings.market_data_source == "SSI" and request.app.state.shared_runtime.market_display_cache_available:
-        return _cached_ssi_quote_page(request, session, symbols=requested_symbols, exchange=exchange, sector_code=sector_code, limit=limit, offset=offset)
+        return _cached_ssi_quote_page(request, session, symbols=requested_symbols, exchange=exchange, limit=limit, offset=offset)
     repository = MarketRepository(session)
     try:
         quotes = repository.latest_quotes(
             source=settings.market_data_source,
             symbols=requested_symbols,
             exchange=exchange,
-            sector_code=sector_code,
             limit=limit,
             offset=offset,
         )
@@ -94,7 +123,6 @@ async def list_quotes(
         row_payload["updated_at"] = row_payload["observed_at"]
         row_payload["data_status"] = "AVAILABLE"
         row_payload["matching_eligible"] = False
-        row_payload["conditional_orders_eligible"] = False
         payload.append(row_payload)
     if settings.market_data_source == "SSI" and stream is not None:
         present = {str(row["symbol"]) for row in payload}
@@ -105,14 +133,14 @@ async def list_quotes(
         })
         # The existing SQLite page owns pagination when it has data. With an empty
         # local store, paginate the bounded display buffer, never the whole market.
-        if not payload and not exchange and not sector_code:
+        if not payload and not exchange:
             candidates = [symbol for symbol in observed_symbols if not requested_symbols or symbol in requested_symbols]
             for symbol in candidates[offset : offset + limit]:
                 observations = stream.latest_symbol_observations(symbol)
                 row = _ssi_observation_quote(symbol, observations)
                 if row is not None and symbol not in present:
                     payload.append(row)
-    if not payload and settings.market_data_source == "SSI" and not exchange and not sector_code:
+    if not payload and settings.market_data_source == "SSI" and not exchange:
         from trading_simulator.data.repositories.market_snapshot_reconciliation_repository import MarketSnapshotReconciliationRepository
 
         cached_events = MarketSnapshotReconciliationRepository(session).display_quote_page(
@@ -130,12 +158,11 @@ async def list_quotes(
                 payload.append(row)
     if not payload and settings.market_data_source == "SSI" and request.app.state.shared_runtime.market_display_cache_available:
         from trading_simulator.data.repositories.market_repository import PersistentMarketDisplayCache
-        for item in PersistentMarketDisplayCache(session).latest_security_summaries(symbols=requested_symbols, limit=limit, offset=offset, exchange=exchange, sector_code=sector_code):
+        for item in PersistentMarketDisplayCache(session).latest_security_summaries(symbols=requested_symbols, limit=limit, offset=offset, exchange=exchange):
             summary = item["payload"]
             payload.append({
                 "symbol": item["symbol"], "source": "SSI", "data_status": "AVAILABLE",
                 "exchange": item["catalog"].get("exchange"), "name": item["catalog"].get("name"),
-                "sector_code": item["catalog"].get("sector_code"), "sector_name": item["catalog"].get("sector_name"),
                 "last_price": summary.get("close"), "last_quantity": None,
                 "session_volume": summary.get("totalMatch"), "reference_price": None,
                 "change_percent": summary.get("priceChangePercentage"),
@@ -143,12 +170,11 @@ async def list_quotes(
                 "observed_at": None, "updated_at": item["received_at"],
                 "data_basis": "LAST_AVAILABLE", "freshness_status": "LAST_AVAILABLE",
                 "observation_channel": "SSI_PERSISTENT_SUMMARY_CACHE", "matching_eligible": False,
-                "conditional_orders_eligible": False,
             })
     return payload
 
 
-def _cached_ssi_quote_page(request: Request, session: Session, *, symbols: list[str] | None, exchange: str | None, sector_code: str | None, limit: int, offset: int) -> list[dict[str, object]]:
+def _cached_ssi_quote_page(request: Request, session: Session, *, symbols: list[str] | None, exchange: str | None, limit: int, offset: int) -> list[dict[str, object]]:
     """Read one shared symbol page, then batch-enrich it; O(P*D) RAM, no N+1.
 
     P<=500, D is observed depth. Stored trade/quote and REST summary remain
@@ -160,7 +186,7 @@ def _cached_ssi_quote_page(request: Request, session: Session, *, symbols: list[
     stream = getattr(request.app.state, "ssi_stream", None)
     observed = stream.status_payload.get("observed_events", []) if stream is not None else []
     cache = PersistentMarketDisplayCache(session)
-    candidates = cache.display_symbol_page(observed_symbols=[str(event["symbol"]) for event in observed if event.get("symbol") and event.get("event_type") in {"TRADE", "QUOTE"}], symbols=symbols, exchange=exchange, sector_code=sector_code, limit=limit, offset=offset)
+    candidates = cache.display_symbol_page(observed_symbols=[str(event["symbol"]) for event in observed if event.get("symbol") and event.get("event_type") in {"TRADE", "QUOTE", "MARKET_MASTER"}], symbols=symbols, exchange=exchange, limit=limit, offset=offset)
     if not candidates:
         return []
     page_symbols = [symbol for symbol, _ in candidates]
@@ -192,7 +218,16 @@ def _cached_ssi_quote_page(request: Request, session: Session, *, symbols: list[
                     latest[kind] = event
         row = _ssi_observation_quote(symbol, latest)
         if row is not None:
-            row["data_basis"] = "LAST_AVAILABLE" if all(event.get("freshness_status") == "LAST_AVAILABLE" for kind, event in latest.items() if kind in {"trade", "quote"}) else "WEBSOCKET_OBSERVATION_ONLY"
+            row["data_basis"] = "LAST_AVAILABLE" if all(event.get("freshness_status") == "LAST_AVAILABLE" for event in latest.values()) else "WEBSOCKET_OBSERVATION_ONLY"
+            if latest.get("trade") is None and latest.get("quote") is None and symbol in summaries:
+                item = summaries[symbol]
+                summary = item["payload"]
+                row.update({
+                    "last_price": summary.get("close"),
+                    "trading_date": _ssi_date(summary.get("tradingDate")).isoformat(),
+                    "updated_at": item["received_at"],
+                    "data_basis": "LAST_AVAILABLE",
+                })
         elif symbol in normalized:
             row = _quote_payload(normalized[symbol])
             row.update(_quote_display_metadata(row["observed_at"], channel="SQLITE"))
@@ -201,9 +236,22 @@ def _cached_ssi_quote_page(request: Request, session: Session, *, symbols: list[
             data = item["payload"]
             row = {"symbol": symbol, "last_price": data.get("close"), "session_volume": data.get("totalMatch"), "change_percent": data.get("priceChangePercentage"), "trading_date": _ssi_date(data.get("tradingDate")).isoformat(), "updated_at": item["received_at"], "data_basis": "LAST_AVAILABLE", "freshness_status": "LAST_AVAILABLE"}
         if row is not None:
-            row.update({"source": "SSI", "data_status": "AVAILABLE", "exchange": metadata.get("exchange") or row.get("board"), "sector_code": metadata.get("sector_code"), "sector_name": metadata.get("sector_name"), "matching_eligible": False, "conditional_orders_eligible": False})
+            row.update({"source": "SSI", "data_status": "AVAILABLE", "exchange": metadata.get("exchange") or row.get("board"), "matching_eligible": False})
             rows.append(row)
     return rows
+
+
+def _ssi_observation_date(event: dict) -> date | None:
+    raw = event.get("timestamp_raw")
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}(?:[T ].+)?", value):
+        return None
+    try:
+        return _ssi_date(value[:10])
+    except ValueError:
+        return None
 
 
 def _ssi_observation_quote(symbol: str, observations: dict) -> dict[str, object] | None:
@@ -211,20 +259,40 @@ def _ssi_observation_quote(symbol: str, observations: dict) -> dict[str, object]
     trade = observations.get("trade") or {}
     quote = observations.get("quote") or {}
     master = observations.get("master") or {}
-    if not trade and not quote:
+    if not trade and not quote and not master:
         return None
     fields = trade.get("fields") or {}
     depth = quote.get("fields") or {}
     bids, asks = depth.get("bids") or [], depth.get("asks") or []
     bands = master.get("fields") or {}
-    event = trade or quote
+    event = trade or quote or master
+    trade_date = _ssi_observation_date(trade)
+    master_date = _ssi_observation_date(master)
+    price_change = change_percent = spread = None
+    try:
+        current = Decimal(str(fields.get("price")))
+        reference = Decimal(str(bands.get("reference_price")))
+        if trade_date is not None and trade_date == master_date and current.is_finite() and reference.is_finite() and current > 0 and reference > 0:
+            price_change = str(current - reference)
+            change_percent = str((current - reference) / reference * 100)
+    except (TypeError, ValueError, InvalidOperation):
+        pass
+    if bids and asks:
+        try:
+            bid, ask = Decimal(bids[0]["price"]), Decimal(asks[0]["price"])
+            if bid.is_finite() and ask.is_finite() and 0 < bid <= ask:
+                spread = str(ask - bid)
+        except (InvalidOperation, TypeError, KeyError):
+            pass
     return {
         "symbol": symbol, "source": "SSI", "data_status": "AVAILABLE",
         "last_price": fields.get("price"), "last_quantity": fields.get("quantity"),
         "session_volume": fields.get("total_volume"),
         "reference_price": bands.get("reference_price"),
+        "price_change": price_change, "change_percent": change_percent, "bid_ask_spread": spread,
         "ceiling": bands.get("ceiling"), "floor": bands.get("floor"),
         "board": master.get("board"),
+        "trading_date": trade_date.isoformat() if trade_date is not None else None,
         "bid_price": bids[0]["price"] if bids else None,
         "bid_quantity": bids[0]["quantity"] if bids else None,
         "ask_price": asks[0]["price"] if asks else None,
@@ -234,8 +302,9 @@ def _ssi_observation_quote(symbol: str, observations: dict) -> dict[str, object]
         "updated_at": event.get("received_at_utc"),
         "data_basis": "WEBSOCKET_OBSERVATION_ONLY",
         "observation_channel": "SSI_WEBSOCKET_OBSERVATION",
-        "freshness_status": quote.get("freshness_status", "UNKNOWN"),
-        "matching_eligible": False, "conditional_orders_eligible": False,
+        "freshness_status": event.get("freshness_status", "UNKNOWN"),
+        "age_seconds": event.get("received_age_seconds"),
+        "matching_eligible": False,
         "ssi_observations": observations,
     }
 
@@ -249,6 +318,17 @@ async def get_quote(
     background_tasks: BackgroundTasks,
 ) -> dict[str, object]:
     normalized_symbol = symbol.strip().upper()
+    historical = _historical(request)
+    if historical is not None:
+        quotes = historical.quotes([normalized_symbol])
+        if quotes:
+            return {**quotes[0], "data_status": "AVAILABLE", **_runtime_capability_payload(request)}
+        raise HTTPException(status_code=404, detail={"status": "UNAVAILABLE", "reason": (
+            "NO_HISTORICAL_QUOTE" if historical.loader.demo_membership(historical.trading_date)[0]
+            else "VN30_EFFECTIVE_MEMBERSHIP_UNAVAILABLE"
+        )})
+    if settings.market_data_source == "SSI":
+        _require_vn30_symbol(request, normalized_symbol)
     runtime_owner = request.app.state.shared_runtime
     stream = getattr(request.app.state, "ssi_stream", None)
     observations: dict[str, dict[str, object] | None] = {"trade": None, "quote": None}
@@ -259,16 +339,17 @@ async def get_quote(
         for event in cached:
             key = {"TRADE": "trade", "QUOTE": "quote", "MARKET_MASTER": "master"}.get(event.get("event_type"))
             if key is not None:
-                observations[key] = {**event, "freshness_status": "LAST_AVAILABLE", "matching_eligible": False, "conditional_orders_eligible": False}
+                observations[key] = {**event, "freshness_status": "LAST_AVAILABLE", "matching_eligible": False}
         cached_quote = _ssi_observation_quote(normalized_symbol, observations)
         if cached_quote is not None:
             cached_quote.update({"data_basis": "LAST_AVAILABLE", "freshness_status": "LAST_AVAILABLE", "observation_channel": "SSI_PERSISTENT_OBSERVATION_CACHE"})
             if stream is not None:
                 live = stream.latest_symbol_observations(normalized_symbol)
-                if any(live.get(key) for key in ("trade", "quote")):
-                    cached_quote = _ssi_observation_quote(normalized_symbol, live) or cached_quote
+                merged = {**observations, **{key: value for key, value in live.items() if value is not None}}
+                if any(live.values()):
+                    cached_quote = _ssi_observation_quote(normalized_symbol, merged) or cached_quote
                 background_tasks.add_task(stream.set_viewed_symbol, normalized_symbol)
-            cached_quote.update(_runtime_capability_payload(request))
+            cached_quote.update(_runtime_capability_payload(request, session=session, symbol=normalized_symbol))
             return cached_quote
     if settings.market_data_source == "SSI" and stream is not None:
         await stream.set_active_symbols(runtime_owner.active_ssi_symbols(session))
@@ -278,7 +359,7 @@ async def get_quote(
     def with_observations(payload: dict[str, object]) -> dict[str, object]:
         if settings.market_data_source == "SSI":
             payload["ssi_observations"] = observations
-            payload.update(_runtime_capability_payload(request))
+            payload.update(_runtime_capability_payload(request, session=session, symbol=normalized_symbol))
         return payload
 
     quote = MarketRepository(session).latest_quote(
@@ -294,7 +375,6 @@ async def get_quote(
                 result["updated_at"] = _quote_time_utc(live.observed_at)
                 result["data_status"] = "AVAILABLE"
                 result["matching_eligible"] = False
-                result["conditional_orders_eligible"] = False
                 return with_observations(result)
     if quote is not None:
         result = _quote_payload(quote)
@@ -302,7 +382,6 @@ async def get_quote(
         result["updated_at"] = _quote_time_utc(quote.observed_at)
         result["data_status"] = "AVAILABLE"
         result["matching_eligible"] = False
-        result["conditional_orders_eligible"] = False
         return with_observations(result)
     if settings.market_data_source == "SSI":
         observed_quote = _ssi_observation_quote(normalized_symbol, observations)
@@ -324,7 +403,6 @@ async def get_quote(
                     "observation_channel": "SSI_WEBSOCKET_OBSERVATION",
                     "freshness_status": "UNKNOWN",
                     "matching_eligible": False,
-                    "conditional_orders_eligible": False,
                     "reason": _unavailable_reason(exc.detail),
                 }
             )
@@ -422,9 +500,7 @@ async def _latest_ssi_summary_close(
         "freshness_status": "LAST_AVAILABLE",
         "price_unit_status": "UNCONFIRMED_BY_SSI_REST_SCHEMA",
         "price_type": "SUMMARY_CLOSE_UNCONFIRMED",
-        "official_close_confirmed": False,
         "matching_eligible": False,
-        "conditional_orders_eligible": False,
         "reason": "DISPLAY_ONLY_NOT_AN_OFFICIAL_CLOSE_OR_TRADE_EVENT",
     }
 
@@ -432,6 +508,7 @@ async def _latest_ssi_summary_close(
 @router.get("/history/{symbol}")
 def get_price_history(
     symbol: str,
+    request: Request,
     session: DatabaseSession,
     settings: RuntimeSettings,
     period_start: datetime,
@@ -446,15 +523,16 @@ def get_price_history(
     if end_at <= start_at:
         raise HTTPException(status_code=422, detail="period_end must be later than period_start.")
 
-    repository = MarketRepository(session)
-    rows = repository.price_history(
-        symbol,
-        source=selected_source,
-        start_at=start_at,
-        end_at=end_at,
-        limit=limit + 1,
-        offset=offset,
-    )
+    historical = _historical(request)
+    if historical is not None:
+        rows = historical.history(symbol.strip().upper(), start_at, end_at, limit=limit+1, offset=offset)
+    else:
+        if selected_source == "SSI":
+            _require_vn30_symbol(request, symbol)
+        rows = MarketRepository(session).price_history(
+            symbol, source=selected_source, start_at=start_at, end_at=end_at,
+            limit=limit + 1, offset=offset,
+        )
     has_more = len(rows) > limit
     page = rows[:limit]
     return {
@@ -465,7 +543,7 @@ def get_price_history(
         "data_status": "AVAILABLE" if page else "UNAVAILABLE",
         "reason": None if page else "NO_MARKET_HISTORY_IN_PERIOD",
         "returned_count": len(page),
-        "points": [_quote_payload(row) for row in page],
+        "points": page if historical is not None else [_quote_payload(row) for row in page],
         "next_offset": offset + len(page) if has_more else None,
     }
 
@@ -475,7 +553,6 @@ async def _fetch_security_catalog(
     session: DatabaseSession,
     settings: RuntimeSettings,
     exchange: str | None = None,
-    sector_code: str | None = None,
     query: str | None = Query(default=None, max_length=16),
     index: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=100, ge=1, le=500),
@@ -515,24 +592,21 @@ async def _fetch_security_catalog(
                 detail={"status": "UNAVAILABLE", "reason": "SSI_SECURITY_CATALOG_SCHEMA_INVALID"},
             )
         items = []
+        allowed = frozenset(_live_symbols(request))
         excluded_count = 0
         for item in data:
             try:
                 if not isinstance(item, dict):
                     raise ValueError("Invalid catalogue row")
-                items.append(_ssi_security(item))
+                security = _ssi_security(item)
+                if security["exchange"] == "HOSE" and security["symbol"] in allowed:
+                    items.append(security)
             except (KeyError, TypeError, ValueError, HTTPException):
                 # Do not invent missing instrument fields. An incomplete row
                 # cannot invalidate unrelated, fully validated instruments.
                 excluded_count += 1
-        if sector_code:
-            items = [
-                item for item in items
-                if str(item.get("sector_code") or "").upper() == sector_code.upper()
-            ]
         page = items[offset : offset + limit]
         next_offset = offset + len(page) if offset + len(page) < len(items) else None
-        sector_available = any(item.get("sector_code") or item.get("sector_name") for item in items)
         return {
             "source": "SSI",
             "data_status": "AVAILABLE" if page else "UNAVAILABLE",
@@ -541,14 +615,11 @@ async def _fetch_security_catalog(
             "returned_count": len(page),
             "excluded_count": excluded_count,
             "next_offset": next_offset,
-            "sector_metadata_status": "AVAILABLE" if sector_available else "UNAVAILABLE",
-            "sector_metadata_reason": None if sector_available else "SSI_ICB_METADATA_EMPTY",
             "pagination_metadata": _wire_safe(metadata),
         }
     try:
-        rows, sector_available = MarketRepository(session).list_security_catalog(
+        rows = MarketRepository(session).list_security_catalog(
             exchange=exchange,
-            sector_code=sector_code,
             query=query,
             limit=limit + 1,
             offset=offset,
@@ -560,7 +631,6 @@ async def _fetch_security_catalog(
             "reason": str(exc),
             "items": [],
             "next_offset": None,
-            "sector_metadata_status": "UNAVAILABLE",
         }
     has_more = len(rows) > limit
     page = rows[:limit]
@@ -575,15 +645,11 @@ async def _fetch_security_catalog(
                 "exchange": row.exchange,
                 "security_type": row.security_type,
                 "is_active": row.is_active,
-                "sector_code": row.sector_code,
-                "sector_name": row.sector_name,
             }
             for row in page
         ],
         "returned_count": len(page),
         "next_offset": offset + len(page) if has_more else None,
-        "sector_metadata_status": "AVAILABLE" if sector_available else "UNAVAILABLE",
-        "sector_metadata_reason": None if sector_available else "SCHEMA_REVISION_DOES_NOT_INCLUDE_SECTOR_FIELDS",
     }
 
 
@@ -591,6 +657,19 @@ async def _fetch_security_catalog(
 def list_market_sessions(
     request: Request, settings: RuntimeSettings, session: DatabaseSession,
 ) -> dict[str, object]:
+    historical = _historical(request)
+    if historical is not None:
+        observed = historical.session()
+        return {
+            "source": HISTORICAL_SOURCE, **historical.status(),
+            "data_status": "AVAILABLE" if observed else "UNAVAILABLE",
+            "reason": None if observed else "NO_HISTORICAL_SESSION_OBSERVATION",
+            "sessions": [{
+                "exchange": "HOSE", "state": observed["status"] if observed else None,
+                "observed_at": observed["ts"] if observed else None,
+                "data_status": "AVAILABLE" if observed else "UNAVAILABLE", "matching_allowed": False,
+            }],
+        }
     runtime = request.app.state.shared_runtime.for_source(settings.market_data_source)
     engine = SessionEngine(ExchangeRuleEngine(session))
     now = datetime.now(UTC)
@@ -621,10 +700,7 @@ def list_market_sessions(
             },
             "observed_session": {"basis": "OBSERVED_SESSION", **evidence},
             "calendar_reason": calendar_reason,
-            "matching_allowed": (
-                settings.market_data_source != "SSI"
-                and engine.is_matching_window(window, at=now, observed=observed)
-            ),
+            "matching_allowed": engine.is_matching_window(window, at=now, observed=observed),
         })
     available = any(item["data_status"] == "AVAILABLE" for item in items)
     return {
@@ -646,7 +722,22 @@ def get_security_status(
     session: DatabaseSession,
     settings: RuntimeSettings,
 ) -> dict[str, object]:
-    security, _ = MarketRepository(session).get_security_catalog_record(symbol)
+    historical = _historical(request)
+    if historical is not None:
+        allowed, _ = historical.loader.demo_membership(historical.trading_date)
+        key = symbol.strip().upper()
+        if key not in allowed:
+            raise HTTPException(status_code=404, detail={"status": "UNAVAILABLE", "reason": "VN30_EFFECTIVE_MEMBERSHIP_UNAVAILABLE"})
+        master = next(historical.loader.day_rows(
+            "static", historical.trading_date, identities=(key,), as_of=historical.now(),
+        ), {})
+        return {"symbol": key, "exchange": "HOSE", "source": HISTORICAL_SOURCE,
+                "market_status": None, "market_status_data_status": "UNAVAILABLE",
+                "market_status_reason": "HISTORICAL_TRADABILITY_UNCONFIRMED",
+                "source_observation": master.get("trading_status") or master.get("stock_status")}
+    if settings.market_data_source == "SSI":
+        _require_vn30_symbol(request, symbol)
+    security = MarketRepository(session).get_security_catalog_record(symbol)
     if security is None:
         raise HTTPException(status_code=404, detail="Security was not found.")
     runtime = request.app.state.shared_runtime.for_source(settings.market_data_source)
@@ -665,12 +756,16 @@ def get_security_status(
 
 
 @router.get("/rules")
-def get_exchange_rules(session: DatabaseSession, exchange: str = "HOSE", on_date: date | None = None) -> dict[str, object]:
+def get_exchange_rules(
+    session: DatabaseSession, request: Request, exchange: str = "HOSE", on_date: date | None = None,
+) -> dict[str, object]:
     """Read the existing versioned rule engine, without changing trading state."""
     _validate_exchange(exchange)
     selected_day = on_date or datetime.now(_BUSINESS_ZONE).date()
     try:
-        rules = ExchangeRuleEngine(session).active_rules(exchange, "EQUITY", on_date=selected_day)
+        rules = ExchangeRuleEngine(session, historical_demo=_historical(request) is not None).active_rules(
+            exchange, "EQUITY", on_date=selected_day,
+        )
     except ConfigError as exc:
         raise HTTPException(status_code=409, detail={"status": "UNAVAILABLE", "reason": "EXCHANGE_RULES_UNAVAILABLE"}) from exc
     return {
@@ -716,7 +811,7 @@ async def _fetch_index(
                     "trading_date": recent["trading_date"], "observed_at": None,
                     "updated_at": recent["updated_at"], "data_basis": "LAST_AVAILABLE",
                     "value": recent["last_price"], "change_points": None,
-                    "change_percent": None, "official_close_confirmed": False,
+                    "change_percent": None,
                 }
             return {
                 "data_status": "UNAVAILABLE",
@@ -773,7 +868,11 @@ async def _fetch_index(
 
 
 @router.get("/ssi/status")
-def get_ssi_status(request: Request, settings: RuntimeSettings) -> dict[str, object]:
+def get_ssi_status(
+    request: Request, settings: RuntimeSettings, session: DatabaseSession,
+    symbol: str | None = Query(default=None, max_length=16),
+    session_id: UUID | None = Query(default=None),
+) -> dict[str, object]:
     if settings.market_data_source != "SSI":
         return {
             "source": settings.market_data_source,
@@ -782,7 +881,7 @@ def get_ssi_status(request: Request, settings: RuntimeSettings) -> dict[str, obj
             "websocket_status": "BLOCKED",
             "websocket_reason": "SSI_SOURCE_NOT_SELECTED",
             "updated_at": None,
-            **_runtime_capability_payload(request),
+            **_runtime_capability_payload(request, session=session, symbol=symbol, session_id=session_id),
         }
     adapter = getattr(request.app.state, "ssi_adapter", None)
     if not isinstance(adapter, RealSSIAdapter):
@@ -802,7 +901,7 @@ def get_ssi_status(request: Request, settings: RuntimeSettings) -> dict[str, obj
         "updated_at": status.rest_updated_at,
         "rate_limit_headers": dict(adapter.rate_limit_headers),
         **_ssi_stream_payload(request),
-        **_runtime_capability_payload(request),
+        **_runtime_capability_payload(request, session=session, symbol=symbol, session_id=session_id),
     }
 
 
@@ -925,6 +1024,7 @@ async def _fetch_ssi_ohlc(
         try:
             point = {
                 "trading_date": row["tradingDate"],
+                "timestamp_raw": row["tradingDate"],
                 "open": _decimal_text(row["open"], "open"),
                 "high": _decimal_text(row["high"], "high"),
                 "low": _decimal_text(row["low"], "low"),
@@ -942,6 +1042,7 @@ async def _fetch_ssi_ohlc(
         "symbol": symbol.strip().upper(),
         "source": "SSI",
         "time_frame": time_frame,
+        "data_basis": "HISTORICAL_OHLCV",
         "period_start": period_start.isoformat(),
         "period_end": period_end.isoformat(),
         "data_status": "AVAILABLE" if points else "UNAVAILABLE",
@@ -953,6 +1054,13 @@ async def _fetch_ssi_ohlc(
 
 @router.get("/index/{index_code}")
 async def get_index(index_code: str, request: Request, session: DatabaseSession, settings: RuntimeSettings, background_tasks: BackgroundTasks, trading_date: date | None = None) -> dict[str, object]:
+    historical = _historical(request)
+    if historical is not None:
+        if trading_date is not None and trading_date != historical.trading_date:
+            return {"source": HISTORICAL_SOURCE, "data_status": "UNAVAILABLE", "reason": "DATE_OUTSIDE_HISTORICAL_CLOCK"}
+        return historical.index(index_code) or {"source": HISTORICAL_SOURCE, "data_status": "UNAVAILABLE", "reason": "NO_INDEX_DATA"}
+    if settings.market_data_source == "SSI" and index_code.replace("-", "").upper() not in INDEX_CODES:
+        raise HTTPException(status_code=404, detail={"status": "UNAVAILABLE", "reason": "INDEX_OUTSIDE_SCOPE"})
     if settings.market_data_source != "SSI":
         return await _fetch_index(index_code, request, session, settings, trading_date)
     try:
@@ -968,9 +1076,27 @@ async def get_index(index_code: str, request: Request, session: DatabaseSession,
 
 @router.get("/securities")
 async def list_security_catalog(request: Request, session: DatabaseSession, settings: RuntimeSettings, background_tasks: BackgroundTasks,
-    exchange: str | None = None, sector_code: str | None = None, query: str | None = Query(default=None, max_length=16),
+                                exchange: str | None = None, query: str | None = Query(default=None, max_length=16),
     index: str | None = Query(default=None, max_length=32), limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0)) -> dict[str, object]:
-    params = {"exchange": exchange, "sector_code": sector_code, "query": query, "index": index, "limit": limit, "offset": offset}
+    historical = _historical(request)
+    if historical is not None:
+        items = [
+            item for item in historical.catalog()
+            if exchange in (None, "HOSE") and index in (None, "VN30")
+            and (not query or item["symbol"].startswith(query.strip().upper()))
+        ]
+        page = items[offset:offset+limit]
+        return {"source": HISTORICAL_SOURCE, "data_status": "AVAILABLE" if page else "UNAVAILABLE",
+                "reason": None if page else "NO_HISTORICAL_VN30_CATALOG",
+                "items": page, "next_offset": offset+limit if len(items) > offset+limit else None}
+    if settings.market_data_source == "SSI":
+        if query:
+            _require_vn30_symbol(request, query)
+        if exchange not in (None, "HOSE") or index not in (None, "VN30"):
+            return {"source": "SSI", "data_status": "UNAVAILABLE", "reason": "OUTSIDE_VN30_SCOPE", "items": []}
+        if not _live_symbols(request):
+            return {"source": "SSI", "data_status": "UNAVAILABLE", "reason": "VN30_EFFECTIVE_MEMBERSHIP_UNAVAILABLE", "items": []}
+    params = {"exchange": exchange, "query": query, "index": index, "limit": limit, "offset": offset}
     async def fetch():
         return await _fetch_security_catalog(request, session, settings, **params)
     if settings.market_data_source != "SSI":
@@ -978,16 +1104,33 @@ async def list_security_catalog(request: Request, session: DatabaseSession, sett
     if sum(value is not None for value in (query, exchange, index)) != 1:
         raise HTTPException(status_code=422, detail="Choose exactly one security selector")
     entity = str(query or exchange or index).upper()
-    return await request.app.state.shared_runtime.market_display_response(background_tasks, "SECURITY_CATALOG", entity, params, fetch)
+    response = await request.app.state.shared_runtime.market_display_response(
+        background_tasks, "SECURITY_CATALOG", entity, params, fetch,
+    )
+    allowed = frozenset(_live_symbols(request))
+    public = {key: value for key, value in response.items() if not key.startswith("sector_")}
+    if isinstance(public.get("items"), list):
+        public["items"] = [
+            {key: value for key, value in item.items() if not key.startswith("sector_")}
+            for item in public["items"]
+            if isinstance(item, dict) and item.get("exchange") == "HOSE" and item.get("symbol") in allowed
+        ]
+    return public
 
 
 @router.get("/ssi/index-list")
 async def get_ssi_index_list(request: Request, settings: RuntimeSettings, background_tasks: BackgroundTasks, board: str | None = None) -> dict[str, object]:
     if settings.market_data_source != "SSI":
         return await _fetch_ssi_index_list(request, settings, board)
-    if board:
-        _validate_exchange(board)
-    return await request.app.state.shared_runtime.market_display_response(background_tasks, "INDEX_LIST", board or "ALL", {"board": board}, lambda: _fetch_ssi_index_list(request, settings, board))
+    if board and board.upper() != "HOSE":
+        return {"source": "SSI", "data_status": "UNAVAILABLE", "reason": "INDEX_OUTSIDE_SCOPE", "items": []}
+    response = await request.app.state.shared_runtime.market_display_response(
+        background_tasks, "INDEX_LIST", "HOSE", {"board": "HOSE"},
+        lambda: _fetch_ssi_index_list(request, settings, "HOSE"),
+    )
+    items = [item for item in response.get("items", []) if isinstance(item, dict)
+             and str(item.get("index", "")).replace("-", "").upper() in INDEX_CODES]
+    return {**response, "items": items, "data_status": "AVAILABLE" if items else "UNAVAILABLE"}
 
 
 @router.get("/ssi/securities-summary")
@@ -996,6 +1139,17 @@ async def get_ssi_securities_summary(request: Request, settings: RuntimeSettings
     symbol: str | None = None, index: str | None = None) -> dict[str, object]:
     if bool(symbol) == bool(index) or period_end < period_start:
         raise HTTPException(status_code=422, detail="Invalid selector or date range")
+    historical = _historical(request)
+    if historical is not None:
+        rows = historical.daily("securities_summary", symbol.strip().upper(), period_start, period_end,
+                                limit=page_size, offset=(page_index-1)*page_size) if symbol else []
+        return {"source": HISTORICAL_SOURCE, "data_status": "AVAILABLE" if rows else "UNAVAILABLE",
+                "reason": None if rows else "NO_HISTORICAL_SUMMARY", "data": rows}
+    if settings.market_data_source == "SSI":
+        if symbol:
+            _require_vn30_symbol(request, symbol.strip())
+        elif index.replace("-", "").upper() not in INDEX_CODES:
+            raise HTTPException(status_code=404, detail={"status": "UNAVAILABLE", "reason": "INDEX_OUTSIDE_SCOPE"})
     params = {"period_start": period_start, "period_end": period_end, "page_index": page_index, "page_size": page_size, "symbol": symbol, "index": index}
     async def fetch():
         return await _fetch_ssi_securities_summary(request, settings, **params)
@@ -1013,6 +1167,20 @@ async def get_ssi_ohlc(symbol: str, request: Request, settings: RuntimeSettings,
     period_start: date, period_end: date, time_frame: str = Query(...), page_index: int = Query(..., ge=1), page_size: int = Query(..., ge=1, le=500)) -> dict[str, object]:
     if period_end < period_start or time_frame not in {"1m", "3m", "5m", "15m", "30m", "1h", "1d"}:
         raise HTTPException(status_code=422, detail="Invalid date range or timeframe")
+    historical = _historical(request)
+    if historical is not None:
+        rows = historical.daily("ohlcv", symbol.strip().upper(), period_start, period_end,
+                                limit=page_size, offset=(page_index-1)*page_size) if time_frame == "1d" else []
+        points = [
+            {"trading_date": row["tradingDate"], "timestamp_raw": row["tradingDate"],
+             **{key: row.get(key) for key in ("open", "high", "low", "close", "volume", "value")}}
+            for row in rows
+        ]
+        return {"source": HISTORICAL_SOURCE, "symbol": symbol.upper(), "time_frame": time_frame,
+                "data_status": "AVAILABLE" if points else "UNAVAILABLE", "points": points,
+                "reason": None if points else "NO_HISTORICAL_OHLCV"}
+    if settings.market_data_source == "SSI":
+        _require_vn30_symbol(request, symbol.strip())
     params = {"period_start": period_start, "period_end": period_end, "time_frame": time_frame, "page_index": page_index, "page_size": page_size}
     async def fetch():
         return await _fetch_ssi_ohlc(symbol, request, settings, **params)
@@ -1042,7 +1210,7 @@ async def synchronize_market_display(app) -> None:
     if not runtime.market_display_cache_available:
         return
     request = Request({"type": "http", "app": app})
-    for code in ("VNINDEX", "VN30", "HNXINDEX", "UPCOMINDEX"):
+    for code in INDEX_CODES:
         try:
             tasks = BackgroundTasks()
             with SessionFactory() as session:
@@ -1052,10 +1220,13 @@ async def synchronize_market_display(app) -> None:
             logging.getLogger(__name__).warning("SSI latest index display refresh unavailable")
     seen = set()
     latest_dates = {}
+    allowed = frozenset(_live_symbols(request))
     for demand in demands:
         kind, entity, params = demand.get("kind"), demand.get("entity"), demand.get("params") or {}
         signature = (kind, entity, params.get("time_frame"))
         if signature in seen or kind not in {"OHLCV", "SECURITIES_SUMMARY"}:
+            continue
+        if (params.get("index") and entity not in INDEX_CODES) or (not params.get("index") and entity not in allowed):
             continue
         seen.add(signature)
         try:
@@ -1180,25 +1351,66 @@ def _ssi_stream_payload(request: Request) -> dict[str, object]:
     return stream.status_payload
 
 
-def _runtime_capability_payload(request: Request) -> dict[str, object]:
+def _runtime_capability_payload(
+    request: Request, *, session: Session | None = None, symbol: str | None = None,
+    session_id: UUID | None = None,
+) -> dict[str, object]:
+    read_only = bool(getattr(request.app.state, "read_only_startup", False))
+    runtime = getattr(request.app.state, "shared_runtime", None)
+    historical = _historical(request)
+    reason = (
+        "SCHEMA_UPGRADE_REQUIRED" if not getattr(request.app.state, "schema_ready", True)
+        else "READ_ONLY_STARTUP" if read_only
+        else "HISTORICAL_FRESH_CONFIRMED_DEPTH_REQUIRED" if historical is not None
+        else "SSI_VALIDATED_SYMBOL_REQUIRED"
+    )
+    admission_reason = reason
+    session_basis = security_basis = None
+    now = datetime.now(UTC)
+    if not read_only and symbol and session is not None and runtime is not None:
+        try:
+            normalized = symbol.strip().upper()
+            if historical is not None and session_id is not None:
+                reason = admission_reason = runtime.historical_order_blocker(
+                    session, normalized, now=historical.now(), simulation_session_id=session_id,
+                )
+            elif historical is None:
+                reason = admission_reason = runtime.ssi_order_blocker(
+                    session, normalized, now=now, simulation_session_id=session_id,
+                )
+            if reason is None:
+                from trading_simulator.data.database.models import Security
+
+                security = session.get(Security, normalized)
+                state = runtime.for_source(HISTORICAL_SOURCE if historical is not None else "SSI").market_state
+                if security is not None:
+                    session_basis = (
+                        "OBSERVED_SESSION" if state.session(security.exchange) is not None
+                        else "SIMULATED_SESSION_BY_SCHEDULE"
+                    )
+                    security_basis = (
+                        "OBSERVED_SECURITY_STATUS" if state.security_status(normalized) is not None
+                        else "SIMULATED_ELIGIBILITY_UNCONFIRMED"
+                    )
+        except ConfigError as exc:
+            reason = admission_reason = "NEEDS_CALENDAR" if str(exc).startswith("NEEDS_CALENDAR:") else "EXCHANGE_RULES_UNAVAILABLE"
     return {
         "runtime_mode": "READ_ONLY_STARTUP"
-        if bool(getattr(request.app.state, "read_only_startup", False))
+        if read_only
         else "STANDARD",
-        "matching_status": "BLOCKED",
-        "matching_reason": "SSI_VISIBLE_DEPTH_OBSERVED_SESSION_SECURITY_STATUS_AND_UPDATE_SEMANTICS_REQUIRED",
-        "quote_unit_status": "SIMULATION_ASSUMPTION",
+        "matching_status": "AVAILABLE" if reason is None else "BLOCKED",
+        "matching_reason": reason,
+        "order_entry_status": "AVAILABLE" if admission_reason is None else "BLOCKED",
+        "order_entry_reason": admission_reason,
+        "simulation_session_basis": session_basis,
+        "simulation_security_basis": security_basis,
+        "liquidity_policy": HISTORICAL_LIQUIDITY_POLICY if historical is not None else None,
+        "rule_policy_basis": runtime.historical_rule_basis if historical is not None and runtime is not None else None,
+        "quote_unit_status": HISTORICAL_QUOTE_UNIT_BASIS if historical is not None else "SIMULATION_ASSUMPTION",
         "quote_price_unit": "VND",
         "quote_quantity_unit": "SHARES",
-        "quote_freshness_basis": "MONOTONIC_RECEIPT_AGE",
+        "quote_freshness_basis": "SIMULATION_RECEIPT_AGE" if historical is not None else "MONOTONIC_RECEIPT_AGE",
         "quote_max_receipt_age_seconds": 5,
-        "conditional_orders_status": "BLOCKED",
-        "conditional_orders_reason": "VALID_TRADE_EVENT_FRESHNESS_AND_IDENTITY_UNCONFIRMED",
-        "eod_status": "BLOCKED",
-        "eod_reason": "OFFICIAL_CLOSE_AND_MARKET_CLOSE_CONFIRMATION_UNAVAILABLE",
-        "force_sell_execution_status": "DISABLED",
-        "corporate_actions_status": "BLOCKED",
-        "auction_status": "DISABLED",
     }
 
 
@@ -1362,8 +1574,6 @@ def _ssi_security(row: dict[str, object]) -> dict[str, object]:
     exchange = board.strip().upper()
     _validate_exchange(exchange)
     lot_size = _integer_value(row.get("lotSize"), "lotSize")
-    icb_code = row.get("icbCode")
-    icb_name = row.get("icbName")
     name_en = row.get("symbolNameEn")
     return {
         "symbol": symbol.strip().upper(),
@@ -1371,8 +1581,6 @@ def _ssi_security(row: dict[str, object]) -> dict[str, object]:
         "name_en": name_en.strip() if isinstance(name_en, str) else None,
         "exchange": exchange,
         "lot_size": lot_size,
-        "sector_code": icb_code.strip() if isinstance(icb_code, str) and icb_code.strip() else None,
-        "sector_name": icb_name.strip() if isinstance(icb_name, str) and icb_name.strip() else None,
         "security_type": None,
         "is_active": None,
         "source": "SSI",
@@ -1435,7 +1643,8 @@ def _wire_safe(value: object) -> object:
 
 def _source(requested: str | None, configured: str) -> str:
     selected = (requested or configured).upper()
-    if selected not in {"SSI", "FAKE"}:
+    selected = "SSI" if selected == "SSI_REALTIME" else selected
+    if selected not in {"SSI", "FAKE", HISTORICAL_SOURCE}:
         raise HTTPException(status_code=422, detail="Unsupported market data source.")
     if selected != configured.upper():
         raise HTTPException(

@@ -2,19 +2,21 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import inspect, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from trading_simulator.config.settings import ConfigError
 from trading_simulator.data.database.connection import run_idempotent_transaction
 from trading_simulator.data.database.models import (
-    ConditionalOrderRecord,
     CashBalance,
+    EventOutbox,
+    IdempotencyRecord,
     Order,
     OrderEvent,
     OrderReservation,
     PortfolioPosition,
+    ScopedMarketSnapshotState,
     SimulationAccount,
     SimulationOwner,
     SimulationSession,
@@ -94,7 +96,16 @@ class SimulationSessionService:
             )
         )
         if replay is not None:
+            if replay.profile_id != profile_id:
+                raise ConfigError("SESSION_RESET_KEY_CONFLICT")
             return self._view(replay)
+        policy = self._policies.get_policy(
+            profile_id, as_of=timestamp.astimezone(UTC).date(),
+        )
+        if profile_id in {"SSI", "SQLITE_HISTORICAL"} and (
+            policy.market_data_source != profile_id or policy.initial_cash_vnd != 1_000_000_000
+        ):
+            raise ConfigError("DEMO_CASH_POLICY_UNAVAILABLE")
         active = self._session.scalar(
             select(SimulationSession)
             .where(
@@ -104,30 +115,31 @@ class SimulationSessionService:
             .with_for_update()
         )
         if active is not None:
-            self._archive_open_orders(active.simulation_session_id, timestamp)
-            active.status = "ARCHIVED"
-            active.archived_at = timestamp
-            if inspect(self._session.connection()).has_table(
-                ConditionalOrderRecord.__tablename__
-            ):
-                self._session.execute(
-                    update(ConditionalOrderRecord)
-                    .where(
-                        ConditionalOrderRecord.simulation_session_id
-                        == active.simulation_session_id,
-                        ConditionalOrderRecord.status == "ACTIVE",
-                    )
-                    .values(
-                        status="CANCELLED",
-                        reason="SESSION_ARCHIVED",
-                        updated_at=timestamp,
-                    )
+            previous_start = active.created_at
+            if previous_start.utcoffset() is None:
+                previous_start = previous_start.replace(tzinfo=UTC)
+            previous_policy = self._policies.get_policy(active.profile_id or "DEFAULT", as_of=previous_start.date())
+            archive_at = timestamp
+            if previous_policy.market_data_source == "SQLITE_HISTORICAL":
+                checkpoint = self._session.get(IdempotencyRecord, f"demo-clock:{active.simulation_session_id}")
+                raw_time = (checkpoint.response_payload or {}).get("simulated_at") if checkpoint else None
+                last_event = self._session.scalar(select(func.max(OrderEvent.occurred_at)).join(
+                    Order, Order.order_id == OrderEvent.order_id,
+                ).join(SimulationAccount, SimulationAccount.account_id == Order.account_id).where(
+                    SimulationAccount.simulation_session_id == active.simulation_session_id,
+                ))
+                archive_at = max(
+                    previous_start,
+                    datetime.fromisoformat(raw_time) if raw_time else previous_start,
+                    last_event.replace(tzinfo=last_event.tzinfo or UTC) if last_event else previous_start,
                 )
-
-        policy = self._policies.get_policy(
-            profile_id,
-            as_of=timestamp.astimezone(UTC).date(),
-        )
+            elif policy.market_data_source == "SQLITE_HISTORICAL":
+                archive_at = datetime.now(UTC)
+            archive_at = max(previous_start, archive_at)
+            self._archive_open_orders(active.simulation_session_id, archive_at)
+            active.status = "ARCHIVED"
+            active.archived_at = archive_at
+            self._session.flush()
         current = SimulationSession(
             simulation_session_id=uuid4(),
             owner_id=owner_id,
@@ -148,6 +160,60 @@ class SimulationSessionService:
             opened_at=timestamp,
         )
         return self._view(current, account_ids=(account_id,))
+
+    def close_orders(self, session_id: UUID, *, at: datetime) -> int:
+        def close(_: Session) -> int:
+            self._record_clock(session_id, at)
+            return self._archive_open_orders(session_id, at)
+        return run_idempotent_transaction(self._session, close)
+
+    def save_historical_clock(self, session_id: UUID, at: datetime) -> None:
+        run_idempotent_transaction(self._session, lambda _: self._record_clock(session_id, at))
+
+    def historical_checkpoint(self, session_id: UUID) -> datetime | None:
+        """Restore the greatest durable simulated timestamp, including after a crash."""
+        record = self._session.get(IdempotencyRecord, f"demo-clock:{session_id}")
+        saved = (record.response_payload or {}).get("simulated_at") if record is not None else None
+        depth_at = self._session.scalar(
+            select(func.max(ScopedMarketSnapshotState.updated_at)).where(
+                ScopedMarketSnapshotState.source == "SQLITE_HISTORICAL",
+                ScopedMarketSnapshotState.simulation_session_id == session_id,
+            )
+        )
+        order_at = self._session.scalar(
+            select(func.max(OrderEvent.occurred_at))
+            .join(Order, Order.order_id == OrderEvent.order_id)
+            .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+            .where(SimulationAccount.simulation_session_id == session_id)
+        )
+        times = [at.replace(tzinfo=at.tzinfo or UTC) for at in (depth_at, order_at) if at is not None]
+        if saved is not None:
+            times.append(datetime.fromisoformat(saved))
+        return max(times, default=None)
+
+    def _record_clock(self, session_id: UUID, at: datetime) -> None:
+        key = f"demo-clock:{session_id}"
+        record = self._session.get(IdempotencyRecord, key)
+        payload = {"simulated_at": at.astimezone(UTC).isoformat()}
+        if record is None:
+            self._session.add(IdempotencyRecord(
+                idempotency_key=key, operation="HISTORICAL_CLOCK", resource_id=session_id,
+                response_payload=payload, created_at=at,
+            ))
+        elif payload["simulated_at"] > (record.response_payload or {}).get("simulated_at", ""):
+            record.response_payload = payload
+
+    def active_for_source(self, source: str, *, owner_id: UUID | None = None) -> SimulationSessionView | None:
+        scope = select(SimulationSession).where(
+            SimulationSession.status == "ACTIVE",
+            self._policies.source_session_filter(self._clock().astimezone(UTC).date(), source),
+        )
+        if owner_id is not None:
+            scope = scope.where(SimulationSession.owner_id == owner_id)
+        sessions = list(self._session.scalars(scope.limit(2)))
+        if len(sessions) > 1:
+            raise ConfigError("ACTIVE_SESSION_OWNER_CONTEXT_REQUIRED")
+        return self._view(sessions[0]) if sessions else None
 
     def _archive_open_orders(self, simulation_session_id: UUID, archived_at: datetime) -> int:
         """Cancel and release open-order holds in bounded pages; O(N) rows, O(B) memory."""
@@ -255,6 +321,13 @@ class SimulationSessionService:
                 )
                 cancelled += 1
 
+            self._session.execute(update(EventOutbox).where(
+                EventOutbox.aggregate_type == "ORDER",
+                EventOutbox.aggregate_id.in_([order.order_id for order, _ in rows]),
+                EventOutbox.event_type.like("MATCHING_PENDING:%"),
+                EventOutbox.published_at.is_(None),
+            ).values(published_at=archived_at))
+
             for account_id, (cash, margin) in cash_by_account.items():
                 updated = self._session.execute(
                     update(CashBalance)
@@ -320,6 +393,58 @@ class SimulationSessionService:
         if len(active) > 1:
             raise ConfigError("ACTIVE_SESSION_OWNER_CONTEXT_REQUIRED")
         return self._view(active[0]) if active else None
+
+    def active_ssi_cash(self) -> SimulationSessionView | None:
+        """Select one ACTIVE SSI session and its CASH accounts without guessing an owner."""
+        today = self._clock().astimezone(UTC).date()
+        active = list(self._session.scalars(
+            select(SimulationSession).where(
+                SimulationSession.status == "ACTIVE",
+                self._policies.ssi_session_filter(today),
+            ).limit(2)
+        ))
+        if len(active) > 1:
+            raise ConfigError("ACTIVE_SESSION_OWNER_CONTEXT_REQUIRED")
+        if not active:
+            return None
+        current = active[0]
+        policy = self._policies.get_policy(current.profile_id or "DEFAULT", as_of=today)
+        if policy.market_data_source != "SSI":
+            raise ConfigError("SIMULATION_POLICY_UNAVAILABLE")
+        accounts = tuple(self._session.scalars(
+            select(SimulationAccount.account_id)
+            .join(CashBalance, CashBalance.account_id == SimulationAccount.account_id)
+            .where(
+                SimulationAccount.simulation_session_id == current.simulation_session_id,
+                SimulationAccount.account_type == "CASH",
+                SimulationAccount.is_active.is_(True),
+            )
+            .order_by(SimulationAccount.created_at, SimulationAccount.account_id)
+        ))
+        if not accounts:
+            raise ConfigError("ACTIVE_SSI_CASH_ACCOUNT_UNAVAILABLE")
+        return self._view(current, account_ids=accounts)
+
+    def ensure_ssi_cash(self) -> bool:
+        """Open the initial SSI CASH account once. Never archive an existing session."""
+        timestamp = self._clock().astimezone(UTC)
+
+        def ensure(_: Session) -> bool:
+            if self.active_ssi_cash() is not None:
+                return False
+            policy = self._policies.get_policy("SSI", as_of=timestamp.date())
+            if policy.market_data_source != "SSI" or policy.initial_cash_vnd != 1_000_000_000:
+                raise ConfigError("SSI_STARTUP_POLICY_UNAVAILABLE")
+            # A new owner keeps any existing FAKE account and its history intact.
+            self._reset_in_transaction(
+                uuid4(),
+                idempotency_key="startup:ssi-cash:v1",
+                profile_id=policy.profile_id,
+                timestamp=timestamp,
+            )
+            return True
+
+        return run_idempotent_transaction(self._session, ensure)
 
     def history(self, owner_id: UUID, *, limit: int = 100) -> list[SimulationSessionView]:
         sessions = self._session.scalars(

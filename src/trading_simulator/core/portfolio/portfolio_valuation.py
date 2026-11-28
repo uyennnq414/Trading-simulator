@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,6 +18,22 @@ from trading_simulator.data.database.models import (
 from trading_simulator.data.repositories.market_repository import MarketRepository
 from trading_simulator.finance.calculations.nav import NAVComponents
 from trading_simulator.finance.policies.policy_manager import PolicyManager, SimulationPolicy
+
+
+HISTORICAL_SOURCE = "SQLITE_HISTORICAL"
+MarkSource = Callable[[Sequence[str], datetime], dict[str, tuple[int, datetime]]]
+_historical_marks: MarkSource | None = None
+
+
+def register_historical_mark_source(source: MarkSource | None) -> None:
+    """Connect valuation to the historical market state (point-in-time marks).
+
+    Historical prices live in the read-only SQLite archive used by the market
+    adapter, not in ``market_quotes``. The runtime registers the adapter here so
+    portfolio summaries and snapshots value holdings at the simulated clock.
+    """
+    global _historical_marks
+    _historical_marks = source
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,38 +80,22 @@ class PortfolioValuator:
         self._policies = PolicyManager(session)
         self._clock = clock
 
-    def marked_positions(
-        self,
-        account_id: UUID,
-        policy: SimulationPolicy,
-    ) -> tuple[tuple[str, int, int], ...]:
-        """Batch-mark positions; unmarked holdings are conservatively excluded from collateral."""
-        positions = list(
-            self._session.execute(
-                select(PortfolioPosition.symbol, PortfolioPosition.quantity).where(
-                    PortfolioPosition.account_id == account_id,
-                    PortfolioPosition.quantity > 0,
-                )
+    def _market_marks(
+        self, symbols: Sequence[str], policy: SimulationPolicy, as_of: datetime,
+    ) -> dict[str, tuple[int, datetime]]:
+        if not symbols:
+            return {}
+        if policy.market_data_source.upper() == "SSI":
+            return self._market.latest_verified_ssi_marks(symbols, as_of=as_of)
+        if policy.market_data_source.upper() == HISTORICAL_SOURCE and _historical_marks is not None:
+            return _historical_marks(symbols, as_of)
+        return {
+            quote.symbol: (quote.last_price, quote.observed_at)
+            for quote in self._market.latest_quotes(
+                source=policy.market_data_source, symbols=symbols, as_of=as_of, limit=len(symbols),
             )
-        )
-        if not positions:
-            return ()
-        symbols = [symbol for symbol, _ in positions]
-        quotes = self._market.latest_quotes(
-            source=policy.market_data_source,
-            symbols=symbols,
-            limit=len(symbols),
-        )
-        prices = {
-            quote.symbol: quote.last_price
-            for quote in quotes
-            if quote.last_price is not None and quote.last_price > 0
+            if type(quote.last_price) is int and quote.last_price > 0
         }
-        return tuple(
-            (symbol, quantity, prices[symbol])
-            for symbol, quantity in positions
-            if symbol in prices
-        )
 
     def value(
         self,
@@ -147,22 +147,14 @@ class PortfolioValuator:
             if position.quantity + position.pending_quantity > 0
         ]
         symbols = [position.symbol for position in held_positions]
-        quote_by_symbol = {}
-        if market_prices_vnd is None:
-            quotes = self._market.latest_quotes(
-                source=active_policy.market_data_source,
-                symbols=symbols,
-                as_of=valuation_time,
-                limit=max(len(symbols), 1),
-            )
-            quote_by_symbol = {quote.symbol: quote for quote in quotes}
+        marks = self._market_marks(symbols, active_policy, valuation_time) if market_prices_vnd is None else {}
         marked: list[PortfolioPositionValue] = []
         for position in held_positions:
-            quote = quote_by_symbol.get(position.symbol)
+            mark = marks.get(position.symbol)
             close_price = (
                 market_prices_vnd.get(position.symbol)
                 if market_prices_vnd is not None
-                else (quote.last_price if quote is not None else None)
+                else (mark[0] if mark is not None else None)
             )
             if close_price is None or close_price <= 0:
                 raise ConfigError(
@@ -179,8 +171,8 @@ class PortfolioValuator:
                     mark_price_vnd=close_price,
                     market_value_vnd=quantity * close_price,
                     quote_observed_at=(
-                        quote.observed_at
-                        if quote is not None
+                        mark[1]
+                        if mark is not None
                         else (market_price_observed_at or {}).get(position.symbol, valuation_time)
                     ),
                 )

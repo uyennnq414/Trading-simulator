@@ -9,6 +9,7 @@ from functools import lru_cache
 from html import escape
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+import tomllib
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import streamlit as st
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +41,12 @@ class FrontendSettings(BaseSettings):
     )
     simulation_mode: bool = True
     market_data_source: str = "SSI"
+
+    @field_validator("market_data_source")
+    @classmethod
+    def normalize_source(cls, value: str) -> str:
+        source = value.strip().upper()
+        return "SSI" if source == "SSI_REALTIME" else source
 
 
 @lru_cache(maxsize=1)
@@ -194,7 +201,8 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
         try:
             app_version = version("trading-simulator")
         except PackageNotFoundError:
-            app_version = "chưa xác định"
+            with (_PROJECT_ROOT / "pyproject.toml").open("rb") as metadata:
+                app_version = tomllib.load(metadata)["project"]["version"]
         st.markdown(
             f"<div class='sidebar-landscape'>{_SIDEBAR_LANDSCAPE_SVG}</div>"
             f"<div class='app-version'>v{escape(app_version)}</div>",
@@ -206,52 +214,55 @@ def _render_scope_controls(client: BackendClient) -> None:
     settings = frontend_settings()
     if True:
         st.text_input(
-            "Owner ID",
-            key="frontend_owner_id",
-            placeholder="UUID owner",
+            "Mã chủ phiên (nếu có nhiều phiên)",
+            key="frontend_owner_selection",
             on_change=_clear_loaded_scope,
         )
         if st.button("Chọn phiên đang hoạt động", use_container_width=True):
             _clear_loaded_scope()
-            owner_id = parse_uuid(st.session_state.get("frontend_owner_id", ""))
-            if owner_id is None:
+            selection = st.session_state.get("frontend_owner_selection", "").strip()
+            owner_id = parse_uuid(selection)
+            if selection and owner_id is None:
                 st.session_state["frontend_scope_message"] = (
-                    "Nhập Owner ID dạng UUID để lấy phiên hiện tại."
+                    "Mã chủ phiên không hợp lệ."
                 )
             else:
-                result = client.get("/simulation/sessions/current", params={"owner_id": owner_id})
+                params = {"owner_id": owner_id} if owner_id else None
+                result = client.get("/simulation/sessions/current", params=params)
                 if result.ok and isinstance(result.data, dict):
+                    st.session_state["frontend_owner_id"] = parse_uuid(result.data.get("owner_id"))
                     _store_active_session(result.data)
                 else:
-                    st.session_state["frontend_scope_message"] = result.message or "Không tải được phiên."
+                    st.session_state["frontend_scope_message"] = "Chưa tải được phiên mô phỏng phù hợp."
 
         current_session = st.session_state.get("frontend_current_session")
         account_choices = st.session_state.get("frontend_account_choices", [])
         if isinstance(current_session, dict):
             session_id = st.session_state.get("frontend_active_session_id", "")
-            st.text_input("Session ID · ACTIVE", value=session_id, disabled=True)
+            st.caption(f"Phiên đang hoạt động · {short_id(session_id)}")
             if account_choices:
                 st.selectbox(
-                    "Account ID",
+                    "Tài khoản mô phỏng",
                     options=account_choices,
                     key="frontend_active_account_id",
+                    format_func=short_id,
                 )
             else:
-                st.caption("Phiên không có account trong response hiện tại.")
+                st.caption("Phiên này chưa có tài khoản.")
         else:
-            st.text_input("Session ID", key="frontend_manual_session_id", placeholder="UUID session")
-            st.text_input("Account ID", key="frontend_manual_account_id", placeholder="UUID account")
+            st.text_input("Mã phiên", key="frontend_manual_session_id")
+            st.text_input("Mã tài khoản", key="frontend_manual_account_id")
         message = st.session_state.get("frontend_scope_message")
         if message:
             st.caption(message)
 
         status, session_id, account_id, scope_verified = selected_scope()
         if status:
-            st.caption(f"Trạng thái session: **{status}**")
+            st.caption(f"Trạng thái phiên · **{display_status(status)}**")
         elif session_id or account_id:
-            st.caption("Scope nhập tay · API sẽ xác thực quan hệ session/account.")
+            st.caption("Đang dùng mã phiên và mã tài khoản đã nhập.")
         else:
-            st.caption("Chưa chọn session/account.")
+            st.caption("Chưa chọn phiên và tài khoản.")
 
         st.divider()
         st.markdown("**Kết nối**")
@@ -272,7 +283,7 @@ def _render_scope_controls(client: BackendClient) -> None:
         st.caption(f"Nguồn dữ liệu: **{settings.market_data_source.upper()}**")
 
         if not scope_verified and session_id and account_id:
-            st.caption("Lệnh thường chỉ bật khi nạp được phiên ACTIVE và account thuộc phiên đó.")
+            st.caption("Chọn một tài khoản thuộc phiên đang hoạt động để quản lý lệnh.")
 
 
 def selected_scope() -> tuple[str | None, str, str, bool]:
@@ -334,6 +345,7 @@ def _store_active_session(current_session: dict[str, Any]) -> None:
 def _clear_loaded_scope() -> None:
     """Drop previously loaded IDs when the owner scope changes or is reloaded."""
     for key in (
+        "frontend_owner_id",
         "frontend_current_session",
         "frontend_loaded_owner_id",
         "frontend_account_choices",
@@ -373,6 +385,7 @@ _PAGE_ICONS = {
     "Trading Terminal": "swap",
     "Portfolio": "wallet",
     "Analytics": "analytics",
+    "Execution Analytics": "analytics",
     "Learning": "book",
 }
 
@@ -406,56 +419,207 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     if isinstance(current, dict) and current.get("created_at"):
         try:
             created = datetime.fromisoformat(str(current["created_at"]).replace("Z", "+00:00"))
-            session_name = f"SIM-{created:%Y%m%d}"
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+            session_name = f"SIM-{created.astimezone(_BUSINESS_TZ):%Y%m%d}"
         except ValueError:
             session_name = None
-    session_label = escape(str(session_name)) if session_name else (
+    session_label = escape(session_name) if session_name else (
         escape(short_id(session_id)) if session_id else "Chưa chọn phiên"
     )
     account_label = escape(short_id(account_id)) if account_id else "Chưa chọn"
     source = settings.market_data_source.upper()
-    safe_source = source if source in {"SSI", "FAKE"} else "Chưa xác nhận"
-
-    status_data: dict[str, Any] = {}
-    if source == "SSI":
+    source_label = {"SSI": "SSI Realtime", "SSI_REALTIME": "SSI Realtime", "SQLITE_HISTORICAL": "SQLite lịch sử"}.get(source, source)
+    connected = False
+    clock_at = datetime.now(_BUSINESS_TZ)
+    clock_note = "Giờ Việt Nam"
+    if source == "SQLITE_HISTORICAL":
+        market = client.get("/market/sessions")
+        data = market.data if market.ok and isinstance(market.data, dict) else {}
+        st.session_state["frontend_market_sessions"] = data
+        connected = market.ok
+        if data.get("as_of"):
+            try:
+                clock_at = datetime.fromisoformat(str(data["as_of"]).replace("Z", "+00:00")).astimezone(_BUSINESS_TZ)
+                clock_note = "Đồng hồ mô phỏng"
+            except ValueError:
+                pass
+    else:
         status_result = client.get("/market/ssi/status")
-        if status_result.ok and isinstance(status_result.data, dict):
-            status_data = status_result.data
-        st.session_state["frontend_market_capabilities"] = status_data
-    health_state = st.session_state.get("frontend_health")
-    connected = (
-        status_data.get("websocket_status") == "CONNECTED"
-        or status_data.get("rest_status") == "CONNECTED"
-        or (isinstance(health_state, dict) and bool(health_state.get("ok")))
-    )
-    ws_updated = status_data.get("websocket_updated_at") or status_data.get("updated_at")
-    connection_title = (
-        "Dữ liệu " + safe_source + (" · Đã kết nối" if connected else " · Chưa xác nhận kết nối")
-        + (f" · cập nhật {vi_timestamp(ws_updated)}" if ws_updated else "")
-    )
+        data = status_result.data if status_result.ok and isinstance(status_result.data, dict) else {}
+        st.session_state["frontend_market_capabilities"] = data
+        connected = "CONNECTED" in (data.get("websocket_status"), data.get("rest_status"))
     session_status = f" ({escape(status)})" if status else ""
     session_class = "chip-green" if status == "ACTIVE" else "chip-muted"
-    now = datetime.now(_BUSINESS_TZ)
     avatar = escape((account_id[:1] or "S").upper()) if account_id else "S"
-    st.markdown(
-        f"""
-        <div class='ts-topbar'>
-          <div class='ts-topbar-left'>
-            <div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>
-              {icon("user")}<span>Tài khoản: <b>{account_label}</b></span>{icon("chevron")}
-            </div>
-            <div class='ts-chip {session_class}'>{icon("calendar")}<span>Phiên: {session_label}{session_status}</span></div>
-            <div class='ts-chip chip-soft'>{icon("database")}<span>Nguồn dữ liệu: {escape(safe_source)}</span></div>
-          </div>
-          <div class='ts-topbar-right'>
-            <div class='ts-icon-btn {"" if connected else "has-dot"}' title='{escape(connection_title)}'>{icon("bell")}</div>
-            <div class='ts-clock'>{now:%H:%M:%S}<span class='sep'></span>{now:%d/%m/%Y}</div>
-            <div class='ts-avatar'>{avatar}</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    connection_title = "Đã kết nối dữ liệu" if connected else "Chưa xác nhận kết nối dữ liệu"
+    left_html = (
+        "<div class='ts-topbar ts-topbar-split'><div class='ts-topbar-left'>"
+        "<div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>"
+        f"{icon('user')}<span>Tài khoản cơ sở: <b>{account_label}</b></span>{icon('chevron')}</div>"
+        f"<div class='ts-chip {session_class}'>{icon('calendar')}<span>Phiên: {session_label}{session_status}</span></div>"
+        f"<div class='ts-chip chip-soft' title='{connection_title}'>{icon('database')}<span>Nguồn dữ liệu: {escape(source_label)}</span>"
+        f"<i class='ts-conn {'on' if connected else 'off'}'></i></div>"
+        "</div></div>"
     )
+    right_html = (
+        "<div class='ts-topbar ts-topbar-split ts-topbar-end'><div class='ts-topbar-right'>"
+        f"<div class='ts-clock' title='{clock_note}'>{clock_at:%H:%M:%S}<span class='sep'></span>{clock_at:%d/%m/%Y}</div>"
+        f"<div class='ts-avatar'>{avatar}</div></div></div>"
+    )
+    left, bell, right = st.columns([7.2, 0.9, 2.2], vertical_alignment="center", gap="small")
+    left.markdown(left_html, unsafe_allow_html=True)
+    with bell:
+        render_notification_center(client)
+    right.markdown(right_html, unsafe_allow_html=True)
+    st.markdown("<div class='ts-topbar-rule'></div>", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------- Order notifications
+
+_NOTIFY_ICONS = {
+    "ORDER_PLACED": ":material/receipt_long:", "ORDER_FILLED": ":material/task_alt:",
+    "ORDER_PARTIALLY_FILLED": ":material/pie_chart:", "ORDER_AMENDED": ":material/edit:",
+    "ORDER_CANCELED": ":material/cancel:", "ORDER_AUTO_CANCELED": ":material/schedule:",
+    "ORDER_HIDDEN": ":material/visibility_off:", "ORDER_REJECTED": ":material/error:",
+    "SETTLED_T2": ":material/account_balance:",
+}
+_SIDE_LABELS = {"BUY": "MUA", "SELL": "BÁN"}
+
+
+def _notification_scope() -> tuple[str, str] | None:
+    _, session_id, account_id, verified = selected_scope()
+    if not verified or not parse_uuid(session_id) or not parse_uuid(account_id):
+        return None
+    return session_id, account_id
+
+
+def _notification_time(value: object) -> str:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return "—"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(_BUSINESS_TZ).strftime("%H:%M:%S %d/%m")
+
+
+def notification_text(item: dict[str, Any]) -> str:
+    """Mã, chiều, giá, khối lượng, thời gian, trạng thái, phần còn chờ và lý do."""
+    side = _SIDE_LABELS.get(str(item.get("side")), str(item.get("side") or ""))
+    parts = [f"**{item.get('title')}**", f"{side} {item.get('symbol') or ''}".strip()]
+    if item.get("quantity") is not None:
+        parts.append(f"KL {format_vi_integer(item.get('quantity'))}")
+    if item.get("price") is not None:
+        parts.append(f"giá {format_vi_integer(item.get('price'))}")
+    if item.get("kind") in {"ORDER_PLACED", "ORDER_PARTIALLY_FILLED", "ORDER_AMENDED"}:
+        parts.append(f"còn chờ {format_vi_integer(item.get('remaining'))}")
+    parts.append(display_status(item.get("status")))
+    parts.append(_notification_time(item.get("at")))
+    text = " · ".join(part for part in parts if part)
+    if item.get("reason"):
+        text += f"  \nLý do: {item.get('reason')}"
+    return text
+
+
+def toast_failure(title: str, response: object) -> None:
+    """Immediate client-side toast for a failed action (nothing was committed)."""
+    reason = None
+    if isinstance(response, ApiResponse):
+        detail = response.data.get("detail") if isinstance(response.data, dict) else None
+        reason = detail.get("reason") if isinstance(detail, dict) else detail or response.message
+    st.toast(f"**{title}**  \nLý do: {reason or 'không xác định'}", icon=":material/error:", duration=5)
+
+
+def _load_notifications(client: BackendClient, scope: tuple[str, str]) -> dict[str, Any]:
+    session_id, account_id = scope
+    result = client.get(f"/trading/sessions/{session_id}/accounts/{account_id}/notifications", params={"limit": 50})
+    return result.data if result.ok and isinstance(result.data, dict) else {}
+
+
+@st.fragment(run_every=3.0)
+def _notification_poller(client: BackendClient) -> None:
+    """Toast new committed notifications every 3 s without reloading the page.
+
+    Seen keys are kept per (session, account); the first poll of a browser session
+    only records existing keys, so refresh/reconnect never replays old toasts.
+    """
+    scope = _notification_scope()
+    if scope is None:
+        return
+    data = _load_notifications(client, scope)
+    items = data.get("items") or []
+    seen_key = f"notify_seen::{scope[0]}::{scope[1]}"
+    seen = st.session_state.get(seen_key)
+    if seen is None:
+        st.session_state[seen_key] = {item["key"] for item in items}
+    else:
+        for item in reversed(items):
+            if item["key"] in seen:
+                continue
+            seen.add(item["key"])
+            st.toast(notification_text(item), icon=_NOTIFY_ICONS.get(item.get("kind"), ":material/notifications:"),
+                     duration=5)
+    unread = int(data.get("unread_count") or 0)
+    st.session_state["notify_unread"] = unread
+    if unread:
+        st.markdown(f"<div class='ts-bell-badge'>{min(unread, 99)}{'+' if unread > 99 else ''}</div>",
+                    unsafe_allow_html=True)
+
+
+def render_notification_center(client: BackendClient) -> None:
+    """Shared bell for all pages: unread badge, history, mark read, dismiss."""
+    scope = _notification_scope()
+    with st.popover("", icon=":material/notifications:", help="Thông báo lệnh", key="notify_bell"):
+        if scope is None:
+            st.caption("Chọn phiên và tài khoản mô phỏng để xem thông báo.")
+        else:
+            _notification_panel(client, scope)
+    _notification_poller(client)
+
+
+@st.fragment
+def _notification_panel(client: BackendClient, scope: tuple[str, str]) -> None:
+    session_id, account_id = scope
+    data = _load_notifications(client, scope)
+    items = data.get("items") or []
+    root = f"/trading/sessions/{session_id}/accounts/{account_id}/notifications/state"
+    st.markdown(f"<div class='ts-notify-head'><b>Thông báo lệnh</b><span>{int(data.get('unread_count') or 0)} chưa đọc</span></div>",
+                unsafe_allow_html=True)
+    if data.get("state_status") == "SCHEMA_UPGRADE_REQUIRED":
+        st.caption("Cần nâng cấp database (alembic upgrade head) để lưu trạng thái đã đọc/đã xóa.")
+    left, right = st.columns(2)
+    if left.button("Đánh dấu tất cả đã đọc", key="notify_read_all", use_container_width=True, disabled=not items):
+        response = client.post(root, json_body={"action": "read_all", "keys": []})
+        if not response.ok:
+            toast_failure("Chưa đánh dấu được", response)
+        st.rerun(scope="fragment")
+    if right.button("Làm mới", key="notify_refresh", use_container_width=True):
+        st.rerun(scope="fragment")
+    if not items:
+        st.caption("Chưa có thông báo.")
+        return
+    for item in items[:30]:
+        text_col, read_col, dismiss_col = st.columns([7, 1, 1], vertical_alignment="center")
+        unread_class = "" if item.get("read") else " unread"
+        text_col.markdown(f"<div class='ts-notify-item{unread_class}'>{escape_markdown_html(notification_text(item))}</div>",
+                          unsafe_allow_html=True)
+        if not item.get("read") and read_col.button("", icon=":material/done:", key=f"notify_read_{item['key']}",
+                                                    help="Đánh dấu đã đọc"):
+            client.post(root, json_body={"action": "read", "keys": [item["key"]]})
+            st.rerun(scope="fragment")
+        if dismiss_col.button("", icon=":material/close:", key=f"notify_dismiss_{item['key']}",
+                              help="Xóa khỏi danh sách (không xóa dữ liệu lệnh)"):
+            client.post(root, json_body={"action": "dismiss", "keys": [item["key"]]})
+            st.rerun(scope="fragment")
+
+
+def escape_markdown_html(text: str) -> str:
+    """Render the toast text (with **bold** and line break) as safe HTML."""
+    safe = escape(text)
+    while "**" in safe:
+        safe = safe.replace("**", "<b>", 1).replace("**", "</b>", 1)
+    return safe.replace("  \n", "<br>")
 
 
 def card(key: str):
@@ -495,8 +659,6 @@ def render_api_response_error(response: ApiResponse, *, title: str = "Dữ liệ
     reason = detail.get("reason") if isinstance(detail, dict) else None
     if reason == "SOURCE_MISMATCH":
         st.warning("Tài khoản này sử dụng nguồn dữ liệu khác với SSI hiện tại. Chọn tài khoản phù hợp để xem dữ liệu.")
-    elif isinstance(detail, str) and "requires a margin account" in detail.lower():
-        st.info("Thông tin ký quỹ chỉ áp dụng cho tài khoản margin.")
     elif isinstance(response, ApiResponse) and response.status_code == 404:
         st.info("Chưa có dữ liệu cho tài khoản hoặc khoảng thời gian đã chọn.")
     else:
@@ -516,9 +678,9 @@ def display_status(value: object) -> str:
         "ACTIVE": "Đang hoạt động", "ARCHIVED": "Đã lưu trữ", "PENDING": "Đang chờ",
         "NEW": "Mới tạo", "PARTIALLY_FILLED": "Khớp một phần", "FILLED": "Đã khớp",
         "CANCELED": "Đã hủy", "CANCELLED": "Đã hủy", "REJECTED": "Bị từ chối",
-        "EXPIRED": "Hết hạn", "TRIGGERED": "Đã kích hoạt", "SETTLED": "Đã thanh toán",
+        "EXPIRED": "Hết hạn", "SETTLED": "Đã thanh toán",
         "AVAILABLE": "Đã có dữ liệu", "UNAVAILABLE": "Chưa có dữ liệu", "BLOCKED": "Tính năng tạm thời chưa khả dụng",
-        "UNKNOWN": "Chưa xác nhận", "DISABLED": "Chưa bật", "EDUCATIONAL_ONLY": "Cảnh báo và hướng dẫn",
+        "UNKNOWN": "Chưa xác nhận", "DISABLED": "Chưa bật",
         "FIRST_TRADING_DAY": "Ngày giao dịch đầu tiên", "HALTED": "Tạm dừng", "SUSPENDED": "Đình chỉ",
         "NORMAL": "Bình thường", "WARNING": "Cần chú ý", "RESTRICTED": "Hạn chế",
     }.get(str(value), "Chưa xác nhận")
@@ -531,15 +693,16 @@ def render_empty_table(columns: list[str], message: str = "Chưa phát sinh dữ
     st.dataframe(pd.DataFrame(columns=columns), hide_index=True, use_container_width=True)
 
 
-def render_exchange_rules(client: BackendClient, *, key: str, symbol: str = "") -> None:
+def render_exchange_rules(client: BackendClient, *, key: str, symbol: str = "", on_date: date | None = None) -> None:
     """Read configured rules and observed status; no exchange calculations in UI."""
     import pandas as pd
 
     with st.expander("Quy tắc sàn và điều kiện giao dịch", expanded=False):
-        exchange = st.selectbox("Sàn giao dịch", ["HOSE", "HNX", "UPCOM"], key=f"{key}_exchange")
-        signature = (exchange, business_today())
+        exchange = "HOSE"
+        day = on_date or business_today()
+        signature = (exchange, day)
         if st.button("Làm mới quy tắc", key=f"{key}_refresh") or st.session_state.get(f"{key}_signature") != signature:
-            st.session_state[f"{key}_rules"] = client.get("/market/rules", params={"exchange": exchange})
+            st.session_state[f"{key}_rules"] = client.get("/market/rules", params={"exchange": exchange, "on_date": day.isoformat()})
             st.session_state[f"{key}_signature"] = signature
         result = st.session_state.get(f"{key}_rules")
         if not isinstance(result, ApiResponse) or not result.ok:
@@ -564,7 +727,7 @@ def render_exchange_rules(client: BackendClient, *, key: str, symbol: str = "") 
         if statuses:
             st.caption("Trạng thái mã được quy tắc cho phép: " + ", ".join(display_status(value) for value in statuses))
         if symbol:
-            scope = (symbol, exchange)
+            scope = (symbol, exchange, day)
             if st.session_state.get(f"{key}_status_scope") != scope:
                 st.session_state[f"{key}_status"] = client.get(f"/market/securities/{symbol}/status")
                 st.session_state[f"{key}_status_scope"] = scope
@@ -593,7 +756,11 @@ def render_ssi_observations(data: object) -> None:
     if isinstance(quote, dict):
         fields = quote.get("fields") or {}
         freshness = quote.get("freshness_status")
-        label = "Vừa cập nhật" if freshness == "FRESH_RECEIPT" else "Dữ liệu phiên gần nhất"
+        label = (
+            "Dữ liệu lịch sử đã cũ" if freshness == "STALE"
+            else "Dữ liệu lịch sử" if freshness == "HISTORICAL"
+            else "Vừa cập nhật" if freshness == "FRESH_RECEIPT" else "Dữ liệu phiên gần nhất"
+        )
         st.caption(f"{label} · Cập nhật {vi_timestamp(quote.get('received_at_utc'))}")
         if quote.get("received_age_seconds") is not None:
             st.caption(f"Tuổi dữ liệu: {format_vi_decimal(quote['received_age_seconds'])} giây")
@@ -642,7 +809,7 @@ def format_fraction_percent(value: object) -> str:
         return "—"
     try:
         # Display conversion only: API retains and returns the Decimal fraction.
-        displayed = Decimal(str(value)).scaleb(2)
+        displayed = Decimal(str(value)).scaleb(2).quantize(Decimal("0.01")).normalize()
     except (InvalidOperation, ValueError):
         return "—"
     return format_vi_decimal(displayed, suffix="%")
@@ -732,7 +899,7 @@ html, body, [class*="css"], .stApp, .stApp button, .stApp input { font-family:In
 
 /* ---------- Sidebar ---------- */
 [data-testid="stSidebar"] { background:linear-gradient(180deg,#FBFDFC 0%,#F3FAF6 100%); border-right:1px solid var(--ts-line); }
-[data-testid="stSidebar"][data-collapsed="false"] { min-width:256px !important; max-width:256px !important; width:256px !important; }
+[data-testid="stSidebar"][data-collapsed="false"] { min-width:272px !important; max-width:272px !important; width:272px !important; }
 [data-testid="stSidebarHeader"] { height:2.2rem; padding:0 .5rem; }
 [data-testid="stSidebarUserContent"] { padding:0 .85rem 0 .85rem !important; display:flex; flex-direction:column; min-height:calc(100vh - 2.4rem); }
 [data-testid="stSidebarUserContent"] > div { flex:1; display:flex; flex-direction:column; }
@@ -892,5 +1059,70 @@ div[data-baseweb="input"] { border-radius:999px; background:#fff; border-color:#
 .ts-feature b { color:#0F2A3A; font-size:.92rem; }
 .ts-feature p { color:var(--ts-muted); font-size:.8rem; margin:.25rem 0 0 0; }
 .ts-feature span { display:inline-block; margin-top:.45rem; font-size:.72rem; padding:.15rem .55rem; border-radius:999px; background:var(--ts-green-soft); color:var(--ts-green-ink); }
+/* ---------- Thông báo ---------- */
+.ts-topbar-split { border-bottom:none; margin-bottom:0; padding-bottom:0; }
+.ts-topbar-end { justify-content:flex-end; }
+.ts-topbar-rule { border-bottom:1px solid var(--ts-line); margin:.2rem 0 1rem 0; }
+.ts-conn { width:8px; height:8px; border-radius:50%; display:inline-block; margin-left:.2rem; }
+.ts-conn.on { background:var(--ts-green); } .ts-conn.off { background:var(--ts-red); }
+.st-key-notify_bell button { border-radius:50% !important; width:40px; height:40px; padding:0 !important; }
+.ts-bell-badge { position:relative; top:-46px; left:26px; width:max-content; min-width:18px; height:18px; padding:0 5px;
+  border-radius:999px; background:var(--ts-red); color:#fff; font-size:.68rem; font-weight:700; line-height:18px;
+  text-align:center; margin-bottom:-18px; pointer-events:none; }
+.ts-notify-head { display:flex; justify-content:space-between; align-items:baseline; gap:1rem; margin-bottom:.4rem; min-width:420px; }
+.ts-notify-head span { color:var(--ts-muted); font-size:.8rem; }
+.ts-notify-item { font-size:.82rem; color:#41535E; line-height:1.35; padding:.35rem .5rem; border-radius:10px; }
+.ts-notify-item.unread { background:var(--ts-green-soft); color:#0F2A3A; }
+[data-testid="stToastContainer"] { top:1rem !important; right:1rem !important; bottom:auto !important; left:auto !important; }
+[data-testid="stToast"] { background:#fff; border:1px solid var(--ts-line); border-left:4px solid var(--ts-green);
+  box-shadow:0 10px 28px rgba(16,43,63,.14); color:#0F2A3A; }
+.ob-row { display:grid; grid-template-columns:.9fr .8fr 1fr 1fr 1fr 1fr 1.3fr 1.2fr; gap:.4rem; align-items:center;
+  font-size:.86rem; color:#24394A; font-variant-numeric:tabular-nums; }
+.ob-row.head { color:var(--ts-muted); font-size:.76rem; border-bottom:1px solid var(--ts-line); padding-bottom:.3rem; }
+.ob-row b { color:#0F2A3A; } .ob-buy { color:#13A36A; font-weight:700; } .ob-sell { color:#E5484D; font-weight:700; }
+.ob-status { display:inline-block; padding:.1rem .5rem; border-radius:999px; background:#F1F5F4; font-size:.74rem; }
+.ob-status.open { background:#FFF4DE; color:#8A5A00; } .ob-status.done { background:var(--ts-green-soft); color:var(--ts-green-ink); }
+.ob-hidden { opacity:.55; }
+
+/* ---------- Bảng giá & popup ---------- */
+.st-key-card_mw_controls { padding:.7rem 1rem !important; }
+.mw-clock { font-size:.92rem; color:#0F2A3A; line-height:1.35; }
+.mw-clock b { font-weight:700; }
+.mw-clock span { display:block; color:var(--ts-muted); font-size:.8rem; }
+.st-key-card_board { padding:.6rem .7rem .4rem .7rem !important; }
+.st-key-card_board [data-testid="stDataFrame"] { border:1px solid #EDF3F0; }
+.board-empty { display:flex; gap:1rem; align-items:flex-start; padding:1.2rem .6rem; color:#41535E; }
+.board-empty .ts-icon { width:38px; height:38px; padding:8px; border-radius:12px; background:var(--ts-green-soft); color:var(--ts-green-ink); }
+.board-empty b { color:#0F2A3A; } .board-empty p { margin:.3rem 0 0 0; font-size:.86rem; color:var(--ts-muted); }
+div[role="dialog"], [data-testid="stDialog"] [role="dialog"] { border-radius:20px !important; background:#fff !important; }
+[data-testid="stDialog"] > div:first-child { background:rgba(15,42,58,.28); }
+.sd-head { display:flex; align-items:baseline; gap:.55rem; flex-wrap:wrap; }
+.sd-sym { font-size:1.6rem; font-weight:800; color:#0F2A3A; }
+.sd-ex { color:var(--ts-muted); font-size:.85rem; }
+.sd-name { color:#24394A; font-weight:600; font-size:.95rem; }
+.sd-price { display:flex; align-items:center; gap:.9rem; margin:.2rem 0 .4rem 0; }
+.sd-price > span { font-size:2.3rem; font-weight:700; letter-spacing:-.01em; }
+.sd-price small { font-size:.9rem; font-weight:600; line-height:1.25; }
+.sd-blocked { display:flex; gap:.6rem; align-items:center; background:#FFF7E8; border:1px solid #F6E2B8; color:#7A5300;
+  border-radius:12px; padding:.6rem .8rem; font-size:.86rem; margin:.2rem 0 .6rem 0; }
+.sd-blocked .ts-icon { color:#C98A00; }
+.sd-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:.45rem; margin:.3rem 0 .7rem 0; }
+.sd-stats > div { background:#F7FAF9; border:1px solid #EDF3F0; border-radius:12px; padding:.4rem .65rem; }
+.sd-stats span { display:block; color:var(--ts-muted); font-size:.74rem; }
+.sd-stats b { font-size:1rem; font-weight:700; color:#0F2A3A; }
+.sd-depth, .sd-trades { width:100%; border-collapse:collapse; font-size:.88rem; font-variant-numeric:tabular-nums; }
+.sd-depth th, .sd-trades th { color:var(--ts-muted); font-weight:500; text-align:right; padding:.35rem .5rem; border-bottom:1px solid #EDF3F0; }
+.sd-depth td, .sd-trades td { text-align:right; padding:.42rem .5rem; border-bottom:1px solid #F3F6F5; font-weight:600; }
+.sd-depth td.q { position:relative; color:#24394A; }
+.sd-depth .bar { position:absolute; top:6px; bottom:6px; opacity:.16; border-radius:4px; }
+.sd-depth .bar.b { right:0; background:#13A36A; } .sd-depth .bar.a { left:0; background:#E5484D; }
+.sd-total { display:flex; align-items:baseline; gap:.6rem; flex-wrap:wrap; background:var(--ts-green-soft); color:#0B5D40;
+  border-radius:12px; padding:.6rem .85rem; margin:.3rem 0 .7rem 0; }
+.sd-total b { font-size:1.1rem; } .sd-total span { margin-left:auto; font-size:.78rem; color:#3E7A62; }
+.st-key-order_side button[aria-checked="true"], .st-key-order_side button[kind$="Active"] { background:#13A36A !important; }
+.mw-index { height:112px; }
+.mw-ready { background:#EAF7F0; border:1px solid #CBEBDB; color:#0B5D40; border-radius:14px; padding:.75rem 1rem; margin:0 0 .8rem 0; font-size:.9rem; }
+.mw-session { height:112px; }
+.stVerticalBlock[class*="st-key-card_mw_orders"] h4 { display:none; }
 @media(max-width:900px) { .block-container { padding:1rem .8rem; } .page-title { font-size:1.5rem !important; } .ts-clock { display:none; } }
 """

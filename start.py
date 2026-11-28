@@ -5,11 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
+
+from stop import pid_alive
 
 
 ROOT = Path(__file__).resolve().parent
@@ -28,23 +33,13 @@ def python_version(executable: Path) -> tuple[int, int, int] | None:
         return None
 
 
-def pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def process_flags() -> int:
     if os.name != "nt":
         return 0
-    return getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
 
 
-def spawn(role: str, argv: list[str], env: dict[str, str], stdout_path: Path, stderr_path: Path) -> dict:
+def spawn(role: str, argv: list[str], env: dict[str, str], stdout_path: Path, stderr_path: Path) -> tuple[dict, subprocess.Popen]:
     with stdout_path.open("ab") as stdout, stderr_path.open("ab") as stderr:
         process = subprocess.Popen(
             argv,
@@ -57,9 +52,6 @@ def spawn(role: str, argv: list[str], env: dict[str, str], stdout_path: Path, st
             start_new_session=(os.name != "nt"),
             close_fds=True,
         )
-    time.sleep(0.8)
-    if process.poll() is not None:
-        raise RuntimeError(f"{role} đã thoát ngay khi khởi động; xem log trong .local.")
     return {
         "pid": process.pid,
         "role": role,
@@ -67,7 +59,23 @@ def spawn(role: str, argv: list[str], env: dict[str, str], stdout_path: Path, st
         "executable": os.path.relpath(VENV_PYTHON, ROOT),
         "process_group": process.pid if os.name != "nt" else None,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
-    }
+    }, process
+
+
+def wait_until_ready(process: subprocess.Popen, path: str, role: str) -> None:
+    opener = build_opener(ProxyHandler({}))
+    deadline = time.monotonic() + 45
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            with opener.open(path, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except (OSError, URLError):
+            time.sleep(0.25)
+    exit_code = process.poll()
+    if exit_code is not None:
+        raise RuntimeError(f"{role} đã thoát khi khởi động (mã {exit_code}); xem log trong .local.")
+    raise RuntimeError(f"{role} chưa sẵn sàng; xem log trong .local.")
 
 
 def terminate_new_process(entry: dict | None) -> None:
@@ -86,7 +94,25 @@ def terminate_new_process(entry: dict | None) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--read-only-startup", action="store_true", help="Khởi động API ở chế độ chỉ xem, tắt scheduler ghi nghiệp vụ.")
+    parser.add_argument("--initialize-ssi-session", action="store_true", help="Mở tài khoản SSI CASH mô phỏng lần đầu nếu chưa có phiên hợp lệ.")
+    parser.add_argument("--source", choices=("SSI_REALTIME", "SQLITE_HISTORICAL"))
+    parser.add_argument("--historical-at", help="Mốc lịch sử ISO 8601 có múi giờ, ví dụ 2026-11-13T10:00:00+07:00.")
+    parser.add_argument("--confirm-switch", action="store_true", help="Xác nhận lưu trữ phiên hiện tại và mở phiên CASH mới.")
     args = parser.parse_args()
+    if args.confirm_switch and (args.source is None or args.read_only_startup):
+        parser.error("--confirm-switch cần --source và chế độ vận hành có ghi nghiệp vụ.")
+    if args.historical_at and args.source != "SQLITE_HISTORICAL":
+        parser.error("--historical-at cần --source SQLITE_HISTORICAL")
+    if args.historical_at:
+        from datetime import datetime
+
+        try:
+            if datetime.fromisoformat(args.historical_at).utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            parser.error("--historical-at phải là thời gian ISO 8601 có múi giờ.")
+    if args.source == "SQLITE_HISTORICAL" and args.initialize_ssi_session:
+        parser.error("Chế độ lịch sử không khởi tạo phiên SSI.")
 
     if not VENV_PYTHON.is_file():
         raise RuntimeError("Chưa có .venv. Chạy python setup.py trước.")
@@ -100,19 +126,36 @@ def main() -> int:
 
     if STATE_FILE.is_file():
         try:
-            previous = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            previous = json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError("Không đọc được .local/runtime-processes.json; kiểm tra trước khi khởi động.") from exc
         active = [entry for entry in (previous.get("backend"), previous.get("frontend")) if entry and pid_alive(int(entry["pid"]))]
         if active:
             raise RuntimeError("Có tiến trình từ lần chạy trước còn hoạt động; chạy python stop.py trước.")
 
+    for port in (8000, 8501):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"Cổng {port} đang được sử dụng; kiểm tra tiến trình hiện có.")
+
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
+    env.setdefault("PYTHONFAULTHANDLER", "1")
     source_path = str(ROOT / "src")
     env["PYTHONPATH"] = source_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if args.source:
+        env["MARKET_DATA_SOURCE"] = args.source
+    if args.historical_at:
+        env["HISTORICAL_AS_OF"] = args.historical_at
     if args.read_only_startup:
         env["TRADING_SIMULATOR_READ_ONLY_STARTUP"] = "1"
+    if args.confirm_switch:
+        from uuid import uuid4
+
+        env["TRADING_SIMULATOR_CONFIRM_SWITCH"] = uuid4().hex
+    read_only = env.get("TRADING_SIMULATOR_READ_ONLY_STARTUP", "").strip().casefold() in {"1", "true", "yes"}
+    if args.initialize_ssi_session:
+        env["TRADING_SIMULATOR_INITIALIZE_SSI_SESSION"] = "1"
 
     backend_args = [
         str(VENV_PYTHON), "-m", "uvicorn", "trading_simulator.app.main:app",
@@ -124,27 +167,31 @@ def main() -> int:
         "--server.headless", "true", "--browser.gatherUsageStats", "false",
         "--client.showErrorDetails", "none",
     ]
-    state: dict = {"backend": None, "frontend": None, "read_only_startup": bool(args.read_only_startup)}
+    state: dict = {"backend": None, "frontend": None, "read_only_startup": read_only}
     try:
-        state["backend"] = spawn("backend", backend_args, env, STATE_DIR / "backend-console.log", STATE_DIR / "backend-console-error.log")
-        state["frontend"] = spawn("frontend", frontend_args, env, STATE_DIR / "frontend-console.log", STATE_DIR / "frontend-console-error.log")
+        state["backend"], backend = spawn("backend", backend_args, env, STATE_DIR / "backend-console.log", STATE_DIR / "backend-console-error.log")
+        wait_until_ready(backend, "http://127.0.0.1:8000/health", "FastAPI")
+        state["frontend"], frontend = spawn("frontend", frontend_args, env, STATE_DIR / "frontend-console.log", STATE_DIR / "frontend-console-error.log")
+        wait_until_ready(frontend, "http://127.0.0.1:8501/_stcore/health", "Streamlit")
         temp_file = STATE_FILE.with_suffix(".tmp")
         temp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
         temp_file.replace(STATE_FILE)
-    except Exception:
+    except BaseException:
         terminate_new_process(state["frontend"])
         terminate_new_process(state["backend"])
         raise
 
     print("FastAPI:   http://127.0.0.1:8000")
     print("Streamlit: http://127.0.0.1:8501")
-    if args.read_only_startup:
+    if read_only:
         print("ReadOnlyStartup: bật; scheduler nghiệp vụ và phục hồi lệnh chờ được tắt.")
     print("Dừng hai tiến trình bằng: python stop.py")
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

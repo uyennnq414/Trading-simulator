@@ -1,423 +1,184 @@
-# TRADING SIMULATOR
+# Trading Simulator
 
-Ứng dụng mô phỏng giao dịch cổ phiếu Việt Nam. Lệnh chỉ được xử lý trong
-simulator; hệ thống không gửi lệnh đặt mua/bán thật tới SSI.
+Mô phỏng giao dịch cổ phiếu Việt Nam bằng vốn ảo và dữ liệu thị trường SSI. Lệnh được xử lý trong bộ khớp mô phỏng nội bộ.
 
-## Môi trường
+## Bắt đầu từ bản clone
 
-- Git.
-- CPython 3.12.10 là phiên bản chuẩn. Script cũng chấp nhận bản vá mới hơn trong
-  nhánh 3.12 nếu máy thiếu bản chuẩn. Dự án dùng một môi trường duy nhất tại
-  `.venv`; Python trong môi trường được tự chọn theo Windows, macOS hoặc Linux.
-- SQLite đi cùng Python. Redis là cache tùy chọn; chạy local không cần Docker.
+Cần Python **3.12.10 trở lên trong nhánh 3.12**. Dự án phiên bản **0.1.0** sử dụng SSI SDK **3.3.2** và websockets **15.0.1**. Sau khi clone hoặc giải nén, mở terminal tại thư mục chứa `setup.py` rồi chạy:
 
-`pyproject.toml` là nguồn khai báo dependency và dải phiên bản. Các phiên bản
-đang cài trong `.venv` của workspace khi cập nhật tài liệu:
-
-| Package | Phiên bản local |
-|---|---:|
-| Trading Simulator | 0.1.0 |
-| CPython | 3.12.10 |
-| SSI SDK | 3.3.2 |
-| FastAPI | 0.165.0 |
-| HTTPX | 0.28.1 |
-| Pydantic | 2.14.4 |
-| pydantic-settings | 2.16.3 |
-| SQLAlchemy | 2.1.9 |
-| Alembic | 1.20.1 |
-| Streamlit | 1.67.0 |
-| Plotly | 6.9.0 |
-| Pandas | 3.1.1 |
-| Uvicorn | 0.54.0 |
-| websockets | 15.0.1 |
-| Redis client | 6.4.0 |
-
-Hai gói `ssi-sdk==3.3.2` và `websockets==15.0.1` được chốt phiên bản
-trong `pyproject.toml`. `setup.py` dùng
-`requirements-ssi.lock` để xác minh SHA-256 của hai wheel này. Các dependency
-còn lại dùng dải phiên bản trong `pyproject.toml`.
-
-## Cài đặt bản clone mới
-
-Windows:
-
-```console
-git clone <repository-url>
-cd trading-simulator
-py -3.12 setup.py --initialize-database
+```bash
+python setup.py --initialize-database
 ```
 
-macOS/Linux dùng `python3.12 setup.py --initialize-database` sau khi clone.
+Script tạo hoặc tái sử dụng `.venv`, cài dependencies theo `pyproject.toml` và `requirements-ssi.lock`, sao chép `.env.example` nếu chưa có `.env` và nạp cấu hình giao dịch theo cơ chế insert-only. Cờ `--initialize-database` chỉ chạy Alembic cho database mới. Với database đã tồn tại, `python setup.py` giữ nguyên revision.
 
-`setup.py` kiểm tra Python trong `.venv` có khởi chạy được hay không.
-Nếu môi trường thiếu, bị hỏng hoặc dùng phiên bản không tương thích, script tìm
-Python phù hợp, lưu thư mục cũ vào `.local/` và tạo lại `.venv`.
-Script cài các dependencies trong `pyproject.toml`, gồm nhóm frontend và dev,
-từ wheel đã phát hành. Mã nguồn dự án được nạp trực tiếp từ `src/`.
-Script tạo `.env` từ `.env.example` khi chưa có file cấu hình.
-Tùy chọn `--initialize-database` chỉ dùng để khởi tạo SQLite cho bản clone chưa có
-database.
+Nếu bản clone có bộ dữ liệu trong `data_sample/historical_demo/`, setup tự giải nén vào `data/market_data/` và nạp cấu hình demo. Để mở phiên lịch sử bằng dữ liệu đó, chạy lệnh sau. Dùng một trong sáu ngày được liệt kê bên dưới và bỏ `--confirm-switch` khi mở lại phiên cùng ngày.
 
-### Xử lý lỗi môi trường
-
-- **Không tìm thấy Python tương thích.** Cài CPython 3.12.10 từ trang phát hành
-  chính thức; bật Python Launcher/PATH trên Windows hoặc thêm `python3.12` vào
-  PATH trên macOS/Linux, rồi chạy lại lệnh setup ở trên.
-- **`No Python at ...` hoặc thiếu package.** Dùng `py -3.12 setup.py` trên
-  Windows hoặc `python3.12 setup.py` trên macOS/Linux. Để tạo lại môi trường,
-  thêm `--recreate-venv`; có thể chọn interpreter bằng `--python <đường-dẫn>`.
-  Trong VS Code chọn `.venv` bằng **Python: Select Interpreter**.
-- **Pip báo sai hash hoặc thiếu wheel.** Kiểm tra kết nối PyPI và chạy lại
-  setup để dùng các phiên bản đã chốt.
-
-## Cấu hình SSI
-
-Điền credential SSI riêng trong `.env` tại clone local:
-
-```ini
-SSI_BASE_URL=https://api.ssi.com.vn
-SSI_WS_URL=wss://stream.ssi.com.vn/ws/v3
-SSI_API_KEY=<API_KEY_CUA_BAN>
-SSI_API_SECRET=<API_SECRET_CUA_BAN>
-SSI_PRIVATE_KEY=
-
-MARKET_DATA_SOURCE=SSI
-SIMULATION_MODE=true
-AUCTION_ENABLED=false
+```powershell
+python start.py --source SQLITE_HISTORICAL --historical-at "2026-11-13T09:00:00+07:00" --confirm-switch
 ```
 
-Không đưa credential hoặc private key vào Streamlit, log, báo cáo hay Git. Luồng
-FastConnect V3 hiện dùng API Key/Secret để cấp token; không gửi OTP hoặc ký
-request token bằng Private Key. Trang `/settings` chỉ hiển thị trạng thái đã
-cấu hình và kiểm tra cấp token; trang không lưu credential vào SQLite.
+Trong Market Watch, nhấn **Phát** để đồng hồ mô phỏng chạy từ 09:00. Chế độ này dùng SQLite trên máy và chạy được khi chưa có credential SSI. Cài dependencies lần đầu vẫn cần mạng hoặc kho package của bạn.
 
-REST dùng `https://api.ssi.com.vn`, `POST /api/v3/auth/token` với `apiKey` và
-`apiSecret`, và `POST /api/v3/auth/refresh` với `refreshToken`. Access token
-được gửi qua `Authorization: Bearer`. Thời hạn lấy từ `expiresAt` và
-`refreshExpiresAt`; không có fallback thời hạn cố định. Adapter chỉ cho phép
-GET trong `/api/v3/data/`, không gọi Trading API hoặc FCO API.
+Giao diện chạy được với `.env` mặc định và hiển thị trạng thái chưa có dữ liệu khi thiếu nguồn thị trường. Để dùng SSI Market Data, điền `SSI_API_KEY` và `SSI_API_SECRET` của bạn trong `.env` trên máy local. SSI Market Data không cần `SSI_PRIVATE_KEY`. Giữ `SIMULATION_MODE=true` và `MARKET_DATA_SOURCE=SSI_REALTIME`. Bảng giá VN30 còn cần file `data/market_data/vn30_constituents.csv` có 30 mã HOSE và nguồn xác nhận cho từng khoảng hiệu lực. CSV dùng cột `symbol,effective_from,effective_to,exchange,source_reference`, với ngày dạng `YYYY-MM-DD`. Không chia sẻ file `.env`, token, dữ liệu SQLite, backup hoặc log.
 
-## Chạy ứng dụng
-
-Khởi động FastAPI và Streamlit bằng Python:
-
-```console
-python start.py
-```
-
-Dùng `python start.py --read-only-startup` để bật chế độ chỉ xem. Dừng đúng các
-tiến trình do ứng dụng khởi chạy bằng:
-
-```console
-python stop.py
-```
-
-- Streamlit: <http://127.0.0.1:8501>
-- FastAPI: <http://127.0.0.1:8000>
-- Swagger: <http://127.0.0.1:8000/docs>
-- Health: <http://127.0.0.1:8000/health>
-- SSI Settings: <http://127.0.0.1:8000/settings>
-
-Giao diện Streamlit gồm Market Watch, Trading Terminal, Portfolio, Analytics và
-Learning. Mở mục **Thiết lập phiên mô phỏng** trong sidebar để chọn session và
-account. Dữ liệu thị trường và các chỉ tiêu chưa có được hiển thị UNAVAILABLE.
-
-SQLite local nằm tại `data/trading_simulator.db`. Persistent Market Data Cache
-sử dụng revision `0028_market_display_cache`. Không chạy migration trên database đã có dữ liệu bằng script
-setup. Bản clone mới chỉ tạo database từ Alembic head khi người dùng gọi
-`python setup.py --initialize-database`.
-
-## Quy tắc sàn và lịch phiên
-
-Bộ quy tắc mô phỏng `VN-EQUITY-6.3` có hiệu lực trong dự án từ 25/11/2026.
-Chỉ hỗ trợ cổ phiếu, LIMIT (LO) và lô chẵn 100 cổ phiếu. Cửa sổ phiên
-dùng giờ Việt Nam `Asia/Ho_Chi_Minh` theo khoảng `[start, end)`. OMS kiểm tra
-bước giá, khối lượng, biên độ và trạng thái mã trước khi nhận lệnh. Khớp lệnh
-yêu cầu cả phiên Continuous theo lịch và trạng thái phiên đã xác nhận.
-ATO, ATC, PLO và thỏa thuận đang `DISABLED` trong simulator.
-Trần/sàn chính thức đã xác nhận được ưu tiên. Khi chỉ có giá tham chiếu đã
-xác nhận, OMS đối chiếu giá đặt hợp lệ theo bước giá với biên độ dành riêng
-cho trạng thái đã biết. API `/market/sessions` hiển thị riêng phiên dự kiến
-và trạng thái quan sát.
-
-Nguồn quy định theo [HOSE](https://staticfile.hsx.vn/Uploads/UploadDocuments/2453338/HTGD_Quy%20dinh%20can%20biet%20khi%20GDCK%20tren%20HOSE_T2.2026.pdf)
-và [HNX/UPCoM](https://www.hnx.vn/vi-vn/hoi-dap.html).
-
-### Vận hành realtime và lịch thanh toán
-
-Simulator tích lũy Market Data, Execution, Portfolio và EOD Snapshot từ khi
-bắt đầu vận hành. Không dựng dữ liệu thị trường hoặc NAV quá khứ. EOD chỉ được
-tạo khi có trạng thái đóng cửa, giá `OFFICIAL_CLOSE` và trạng thái tài sản/nghĩa
-vụ đúng thời điểm. `EOD_PENDING` từ ngày cũ thiếu dữ liệu tại thời điểm đó
-được ghi `UNAVAILABLE`; không dùng số dư hiện tại để tái dựng.
-
-Giá, trần/sàn/tham chiếu, trạng thái phiên và trạng thái mã ưu tiên dữ liệu
-SSI realtime **khi contract của từng trường đã xác nhận**. Lịch ngày/giờ
-chỉ mô tả phiên dự kiến; không xác nhận SSI đang mở hoặc mã đang giao dịch.
-Quote sử dụng giả định mô phỏng về đơn vị giá/khối lượng và freshness tại thời
-điểm tiếp nhận theo policy 6.5.1. Semantics cập nhật depth, trạng thái phiên/mã
-và Trade event identity vẫn thiếu căn cứ. Matching và Conditional Orders vẫn `BLOCKED` ở nguồn SSI,
-không suy diễn từ Quote và không fallback sang FAKE. Chi tiết ở phần Market
-Watch bên dưới.
-
-Calendar Service cần dữ liệu từ **ngày phát sinh lệnh mô phỏng đến ngày T+2
-dự kiến**, không cần hoàn thiện lịch quá khứ năm 2026 không liên quan. Lịch
-thanh toán cổ phiếu dự kiến theo quyết định trong dự án: thứ Hai–thứ Sáu
-`OPEN`, cuối tuần và ngày nghỉ VSDC được công bố `CLOSED`; ngày làm bù 10/01,
-22/08 vẫn `CLOSED`. Dòng VSDC xác nhận trực tiếp ưu tiên hơn quy tắc chuẩn.
-Seed sinh `day_basis` và `source_ids` cho từng ngày vận hành từ
-`business_seed_2026.json`; manifest này ghi văn bản tương ứng, gồm
-[lịch năm](https://vsdc.vn/vi/ad/189388),
-[Tết Dương lịch](https://vsdc.vn/vi/ad/190545),
-[điều chỉnh tháng 7](https://vsdc.vn/vi/ad/198399),
-[Quốc khánh](https://vsdc.vn/vi/ad/198931) và
-[24/11](https://vsdc.vn/vi/ad1/202680).
-Ngày T+2 **không** xác nhận settlement hoàn tất; chưa có giờ hoàn tất được
-seed, nên scheduler vẫn giữ nghĩa vụ chờ xử lý nếu thiếu căn cứ giờ.
-
-15 quy tắc giao dịch trong `equity_6_3.json` giữ phiên bản
-`VN-EQUITY-6.3`, hiệu lực từ 25/11/2026. `setup.py` gọi seed tự động khi
-database revision 0027 tồn tại; bản clone mới dùng
-`python setup.py --initialize-database`. Seed chỉ kích hoạt khoảng từ **ngày chạy
-setup theo giờ Việt Nam** đến hết phạm vi dữ liệu đã đóng gói; không nhập lịch quá khứ
-trên clone mới. Chạy lại giữ nguyên phiên bản đã có. Database hiện tại đã
-nhập một số lịch 2026 trước điều chỉnh này; các bản ghi và nghĩa vụ đó được
-giữ nguyên. HOSE ngày 24/11/2026 vẫn `NEEDS_CALENDAR` nếu truy vấn quá khứ:
-thiếu thông báo gốc của HOSE, không cần bổ sung để vận hành từ 25/11.
-
-Bản clone chỉ cần hai tệp seed: `data_sample/exchange_rules/equity_6_3.json`
-và `data_sample/exchange_rules/business_seed_2026.json`. Manifest tạo các
-ngày 25/11–31/12/2026 khi chạy setup; các CSV lịch ngày cũ và lịch sử thị
-trường không được phân phối. SQLite, backup và `.env` vẫn nằm trong thư mục
-local bị Git bỏ qua. Không xóa dữ liệu đã nhập trong SQLite hiện tại.
-
-Khi T+2 có thể vượt 31/12/2026, cần bổ sung lịch 2027 **trước** giao dịch
-liên quan: dùng quy tắc tuần đã chốt cùng thông báo nghỉ/ngoại lệ VSDC mới,
-ghi `source_ids`, phiên bản và ngày hiệu lực, mở rộng seed runner cho bộ năm
-mới. Nếu chưa có đủ lịch tới ngày đến hạn, trả `NEEDS_CALENDAR`; không tự dùng
-thứ trong tuần để thay dữ liệu chưa được nhập. Lịch sàn 2027 chỉ bổ sung cho
-ngày hệ thống thực sự vận hành; thời gian đóng cửa dự kiến không thay Market
-Status thực tế. Để nạp lại cấu hình đã có trên database revision 0027:
-
-```console
-# Windows
-.venv\Scripts\python.exe -B -m trading_simulator.data.ingestion.business_config_seed
-
-# macOS/Linux
-.venv/bin/python -B -m trading_simulator.data.ingestion.business_config_seed
-```
-
-## Market Watch và giới hạn SSI hiện tại
-
-Cache quan sát SSI dùng bảng `market_snapshot_audit` hiện hữu, với trạng thái
-`OBSERVATION_ONLY`. Consumer WebSocket gom dữ liệu mới nhất theo loại/mã và ghi
-batch tối đa 512, sau tối đa 60 giây chờ kể từ khi có dữ liệu. Timestamp nguồn
-giữ nguyên trong payload, thời điểm nhận lưu UTC riêng. Bản trùng payload được
-bỏ qua trong transaction SQLite. Cache này độc lập với lệnh, thanh khoản thực
-thi, Ledger và số dư, được phép ghi trong Chế độ xem.
-
-API bảng giá và chi tiết mã đọc dữ liệu quan sát đã lưu khi cần, gắn nhãn dữ
-liệu phiên gần nhất. Cache cá nhân nằm trong database local đã bị Git bỏ qua.
-Lịch sử audit được giữ nguyên. Migration `0028_market_display_cache` bổ sung
-bảng `market_display_cache` cho Index Summary, Securities Summary, OHLCV,
-catalog và danh sách chỉ số. Bản ghi dữ liệu có khóa nguồn/loại/mã/khung thời
-gian/thời điểm nguồn. Các trang truy vấn giữ danh sách tham chiếu đến bản ghi,
-giúp tái sử dụng dữ liệu giữa các khoảng ngày chồng nhau. Giá và giá trị tài
-chính giữ dạng chuỗi Decimal trong JSON. Ngày giao dịch, timestamp nguồn và
-thời điểm nhận được lưu riêng.
-
-API đọc SQLite trước. Khi cache cần cập nhật, SSI được truy vấn sau khi trả
-phản hồi bằng BackgroundTasks của request, dùng chung SDK Auth và HTTP client.
-HTTP 204, lỗi kết nối, dữ liệu rỗng hoặc sai định danh không ghi đè cache.
-Upsert chỉ nhận request mới hơn theo thời điểm bắt đầu truy vấn, giúp request
-cũ hoàn tất muộn không ghi đè request mới. SSI chưa cung cấp timestamp phiên
-bản cho từng bản ghi REST, nên thứ tự phiên bản trong cùng một bar dựa trên
-thời điểm truy vấn. Đây là quy tắc cache kỹ thuật, không xác nhận semantics sàn.
-
-Một chu kỳ DataScheduler hiện hữu chạy theo cấu hình 60 giây, dùng chung
-chu kỳ với maintenance thanh toán. Trong Chế độ xem, chỉ phần cache thị trường
-được chạy. Khi restart hoặc SSI công bố phiên mới, bốn chỉ số được đồng bộ
-phiên gần nhất. Dữ liệu OHLCV/Summary đồng bộ theo tối đa 128 yêu cầu đã lưu
-gần đây, gộp theo mã/khung thời gian. Ngày thực tế được tìm từ Summary trong
-khoảng tra cứu 60 ngày hiện có rồi chỉ tải phiên đó. Không tải lại toàn bộ lịch
-sử hoặc gọi từng mã toàn thị trường. Mỗi trang tối đa 500 bản ghi, mỗi batch
-cache tối đa 512. Dữ liệu nguồn chỉ lưu một bản cho mỗi khóa, không xóa cache
-khi restart hay disconnect. Chưa tự xóa lịch sử cache vì chưa có thời hạn lưu
-được chốt.
-
-Chỉ số hiện tại hiển thị phiên hợp lệ gần nhất. Truy vấn chỉ số theo ngày cụ
-thể phải khớp đúng ngày, thiếu dữ liệu trả trạng thái chưa có dữ liệu. Toàn bộ
-cache này chỉ phục vụ hiển thị. Các trạng thái khóa giao dịch vẫn có hiệu lực.
-
-### Kích hoạt cache SQLite lâu dài
-
-Database local của phiên vận hành đã xác nhận revision 0028, integrity hợp lệ
-và cache hoạt động. Với bản clone hoặc database còn ở revision cũ, dừng ứng
-dụng và tạo backup bằng SQLite Backup API trước khi nâng cấp:
-
-```console
-python stop.py
-python -c "import sqlite3; from pathlib import Path; from datetime import datetime, UTC; Path('.local').mkdir(exist_ok=True); backup=Path('.local') / ('pre_migration_' + datetime.now(UTC).strftime('%Y%m%d_%H%M%S') + '.db.bak'); src=sqlite3.connect('data/trading_simulator.db'); dst=sqlite3.connect(backup); src.backup(dst); dst.close(); src.close(); print(backup.name)"
-# Chỉ khi đã kiểm tra backup và thực sự cần nâng cấp:
-# Windows: .venv\Scripts\python.exe -m alembic upgrade head
-# macOS/Linux: .venv/bin/python -m alembic upgrade head
+```bash
 python start.py --read-only-startup
 ```
 
-Head sau nâng cấp là `0028_market_display_cache`. Nếu thiếu bảng này, ứng dụng
-vẫn dùng luồng SSI hiện có nhưng cache REST lâu dài chưa hoạt động. Sau nâng
-cấp cần restart để runtime nhận schema mới. Mở Market Watch để xem dữ liệu
-đã lưu và đăng ký nhu cầu hiển thị. Dữ liệu chưa từng thu thập cần lần đồng bộ
-SSI đầu tiên. Database, WAL/SHM và backup nằm trong đường dẫn bị Git bỏ qua.
+Mở [Trading Simulator](http://127.0.0.1:8501). FastAPI lắng nghe tại [127.0.0.1:8000](http://127.0.0.1:8000). Chế độ xem đọc cache thị trường SSI và khóa ghi nghiệp vụ.
 
-Luồng hiển thị thị trường hoạt động độc lập với luồng khớp lệnh mô phỏng.
-Market Watch có danh sách mã theo sàn/ngành, danh sách chỉ số, tổng hợp giá
-theo phiên và biểu đồ nến kèm khối lượng. Trading Terminal dùng lại biểu đồ
-lịch sử theo mã đang xem. Các truy vấn tải theo lựa chọn và từng trang, không
-tự gọi riêng từng mã toàn thị trường hoặc tải toàn bộ lịch sử.
+Khi cần khởi tạo tài khoản cơ sở SSI đầu tiên, dừng chế độ xem rồi chạy `python start.py --initialize-ssi-session`. Tài khoản nhận **1.000.000.000 VND ảo**. Script tái sử dụng phiên tài khoản cơ sở SSI hợp lệ đã có. Các lần sau chạy `python start.py` để dùng phiên hiện tại. Backend cần revision `0029_scoped_liquidity` để ghi nghiệp vụ. Dừng hệ thống bằng `python stop.py`.
 
-WebSocket nhận Trade, Quote, thông tin trần/sàn/tham chiếu và cờ phiên nếu SSI
-phát dữ liệu. Dữ liệu quan sát được giữ trong bộ đệm có giới hạn và hiển thị
-kèm thời điểm cập nhật. Các thẻ chỉ số hiện tại tra cứu phiên gần nhất trong
-khoảng hỗ trợ. Bộ lọc lịch sử trả đúng ngày đã chọn, thiếu ngày thì báo rõ.
-Mỗi nhóm dữ liệu có thể chưa khả dụng độc lập. Dữ liệu chưa đủ định danh,
-đơn vị hoặc quy ước thời gian được giữ cho hiển thị, chưa ghi vào bảng nghiệp vụ.
+## Giao diện và thay đổi trong bản này
 
-Market Watch gọi API backend để tải Security Catalog/ICB, index list, index
-summary theo `tradingDate`, securities summary và OHLCV. Mapping index SSI:
+**Loại tài khoản:** tài khoản cơ sở (giao dịch tiền mặt, không ký quỹ). Trong database và API, loại tài khoản vẫn mang mã kỹ thuật `CASH`; giao diện hiển thị là "Tài khoản cơ sở".
 
-| Mã nội bộ | SSI index code |
-|---|---|
-| VN-INDEX | VNINDEX |
-| VN30 | VN30 |
-| HNX-INDEX | HNXINDEX |
-| UPCOM-INDEX | UPCOMINDEX |
+**Market Watch** mở mặc định, theo bố cục bảng giá công ty chứng khoán, nền trắng, nhấn màu xanh:
 
-OHLCV chỉ để hiển thị; không tạo Trade Event, Matching liquidity hoặc lệnh.
-`pageIndex` bắt đầu từ 1; `pageNumber` không được dùng. OHLC REST gửi `from/to`
-dưới dạng `YYYY/MM/DD HH:mm:ss`. HTTP 204 được hiểu là không có dữ liệu, không
-phải giá 0. Khi tra cứu phiên gần nhất, backend kiểm tra `tradingDate` trên các
-trang trả về thay vì giả định trang đầu mới nhất. `securitiesSummary` theo index
-trả dữ liệu chuỗi index, không phải danh sách cổ phiếu thành phần.
+1. Thanh điều khiển: ngày mô phỏng, trạng thái phiên, tốc độ x1/x5/x10, Phát/Dừng/Làm mới/Đến T+2 và nút **Đổi ngày / nguồn dữ liệu**. Nút này mở phiên mới (1 tỷ VND ảo) cho ngày hoặc nguồn đã chọn bằng cách tự chạy `stop.py` và `start.py`; không cần mở terminal. Trang tự kết nối lại sau khoảng 10–20 giây.
+2. Thẻ chỉ số VN-Index, VN30 (HNX-Index, UPCoM-Index hiển thị "chưa có dữ liệu" vì bộ demo chưa có hai sàn này) và trạng thái phiên.
+3. Bảng giá với các tab **VN30 · HOSE · HNX · UPCoM**: Trần, Sàn, TC, ba bước giá mua, khớp lệnh (giá, KL, +/-, %), ba bước giá bán, tổng KL, cao, thấp. Giá hiển thị theo nghìn VND, tô màu trần/sàn/tham chiếu/tăng/giảm. Bảng tự làm mới mỗi 3 giây.
+4. **Nhấn vào một mã** để mở popup: giá, trần/sàn/tham chiếu, mở cửa, trung bình, cao/thấp, tổng KL; biểu đồ nến 1 phút trong ngày và nến ngày trong một tháng; độ sâu ba bước giá; lịch sử khớp 10 phút gần nhất.
+5. Nút **Đặt lệnh** trong popup mở hộp MUA/BÁN (LO, lô 100, phí và thuế 0, thanh toán T+2), có gợi ý giá tốt nhất, sức mua hoặc KL có thể bán. Nút bị vô hiệu hóa kèm lý do khi mã ngoài danh mục mô phỏng VN30, ngày không thuộc sáu ngày hỗ trợ, ứng dụng ở chế độ chỉ xem hoặc chưa có phiên mô phỏng.
+6. Dưới bảng giá: sổ lệnh, sức mua và lịch sử khớp (sửa/hủy lệnh), quy tắc sàn, tổng hợp cuối ngày.
 
-WebSocket Market Data dùng `AsyncAuth`, `AsyncStream` và `Config` của SSI SDK.
-Backend dùng một kết nối chung trong FastAPI lifespan; SDK Auth được chia sẻ cho
-REST và WebSocket để dùng chung token, expiry và refresh. Backend đăng ký Trade,
-Quote, index ticks, Market Flag và chỉ đăng ký mã đang có vị thế/lệnh mô phỏng
-hoặc mã đang xem.
-SDK tự reconnect và phục hồi subscription; backend không tự gửi handshake.
-`client_id` và Private Key không được bịa hoặc yêu cầu cho luồng Market Data.
+Portfolio và Execution Analytics dùng cùng phong cách thẻ trắng, nhấn xanh. Khoảng ngày mặc định bám theo ngày mô phỏng.
 
-Các message WebSocket được giữ trong bộ nhớ giới hạn để hiển thị, tách khỏi
-simulation/execution pipeline. `timestamp_raw` giữ nguyên chuỗi SSI;
-`received_at_utc` là thời điểm backend nhận. Timestamp SSI giữ nguyên timezone
-chưa xác định. Quote dùng freshness theo receipt tối đa 5 giây, gắn nhãn giả
-định mô phỏng. Backend không tạo SSI event ID/sequence và không suy diễn
-Market Flag từ Trade. Quote lọc slot giá hoặc khối lượng bằng 0 khi hiển thị,
-nhưng không coi dữ liệu là full-book snapshot. Index Tick chỉ hiển thị raw fields;
-không dùng `IndexTick.value` làm điểm chỉ số. Matching, Conditional Orders và EOD
-tiếp tục BLOCKED khi thiếu contract; không fallback sang FAKE. Force Sell
-Execution và Auction vẫn DISABLED.
+**Sửa/hủy/ẩn lệnh (sổ lệnh dưới bảng giá).**
 
-### Visible Depth Simulation
+- Lệnh đang mở có nút **Sửa** và **Hủy** (lệnh khớp một phần: **Hủy phần còn lại**). Hủy chỉ giải phóng phần tiền/chứng khoán còn giữ chỗ; phần đã khớp, sổ cái và nghĩa vụ T+2 giữ nguyên. Lệnh đã hủy không còn tham gia khớp theo bảng giá lẫn khớp theo giao dịch.
+- Hủy/sửa và khớp lệnh của cùng một mã được tuần tự hóa (khóa theo mã + transaction `BEGIN IMMEDIATE`; bước ghi khớp kiểm tra lại trạng thái lệnh), nên không thể khớp sau khi hủy đã thành công.
+- Sửa lệnh: giữ thứ tự ưu tiên khi giữ nguyên giá và giảm khối lượng; đổi giá hoặc tăng khối lượng thì xếp lại theo thời điểm sửa. Giữ chỗ được tính lại theo OMS.
+- Lệnh đã kết thúc có nút **Ẩn**. Bộ lọc **Đang hiển thị / Lịch sử đầy đủ / Đã ẩn** để xem lại; **Hiện lại** để bỏ ẩn. Ẩn lệnh không xóa dữ liệu nghiệp vụ.
+- Sửa lỗi: hủy/sửa lệnh ở nguồn SQLite lịch sử trước đây luôn báo lỗi nguồn dữ liệu.
 
-Matching Engine xử lý các mức thanh khoản đã được adapter hợp lệ đưa vào pool
-theo giá tốt nhất trước, rồi thời điểm ưu tiên của lệnh; một lệnh LIMIT có thể
-khớp một phần hoặc qua nhiều mức giá. Liquidity Pool được chia sẻ theo nguồn,
-không theo account. Mỗi mức chỉ dùng khối lượng còn khả dụng; không cộng khối
-lượng từ các Quote khác nhau. Quote trùng không tái cấp phần đã tiêu thụ. Khi
-semantics cập nhật Quote chưa được xác nhận, Quote mới không được dùng để tự
-bổ sung hoặc khôi phục thanh khoản đã tiêu thụ.
+**Thông báo lệnh.** Chuông trên thanh đầu trang (cả ba trang) hiển thị số chưa đọc, lịch sử, đánh dấu đã đọc và xóa khỏi danh sách. Toast góc trên bên phải tự đóng sau 5 giây (có nút đóng) khi đặt lệnh, khớp toàn bộ/một phần, sửa, hủy, ẩn, bị từ chối, tự hủy khi đóng phiên và hoàn tất T+2. Thông báo được dựng từ dữ liệu đã commit (sự kiện OMS, execution, bản ghi lệnh bị từ chối, nghĩa vụ thanh toán) với khóa ổn định, nên không trùng khi tải lại/kết nối lại/thử lại và không bỏ sót lần khớp nào. Thời gian là đồng hồ mô phỏng (lịch sử) hoặc thời gian thực (SSI). Thông báo tách theo tài khoản, phiên và nguồn. Xóa thông báo chỉ ẩn khỏi danh sách.
 
-Policy 6.5.1 gắn nhãn **SIMULATION_ASSUMPTION** cho Quote Price là VND và Quote
-Volume là số cổ phiếu. Đây là giả định của simulator, chưa được SSI xác nhận.
-Chỉ giữ level có giá dương hữu hạn và số cổ phiếu nguyên dương. Timestamp SSI
-được giữ nguyên, `received_at_utc` lưu riêng tại callback tiếp nhận.
+**Nâng cấp database lên `0030_order_view_notification_state`.** Revision này chỉ thêm hai bảng `order_view_states` và `notification_states`, không sửa bảng cũ. Bản cài mới (`setup.py --initialize-database`) tự lên 0030. Với database đã có, dừng ứng dụng, sao lưu `data/trading_simulator.db`, rồi chạy (Windows):
 
-Tuổi Quote được đo bằng monotonic clock từ callback nhận dữ liệu, trước khi
-chờ queue. Tuổi tối đa 5 giây và kết nối phải đang CONNECTED. API đánh giá lại
-khi đọc, trả `FRESH_RECEIPT`, `STALE` hoặc `UNAVAILABLE`. `FRESH_RECEIPT` chỉ
-xác nhận receipt theo policy mô phỏng. Quote mới, kể cả depth giống hệt, cập
-nhật thời điểm nhận nhưng không tái cấp thanh khoản. Queue xử lý tuần tự theo
-thứ tự tiếp nhận nội bộ. Connection generation chỉ dùng để vô hiệu hóa dữ liệu
-trước reconnect, không phải SSI sequence. Mất kết nối, reconnect hoặc tràn queue
-vô hiệu hóa receipt và readiness cũ. Dữ liệu hiển thị trước reconnect vẫn được
-giữ để đọc nhưng không đủ điều kiện sử dụng. Không cần timer hoặc polling mới.
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) "src")
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
 
-ReadOnlyStartup tiếp tục được giữ. Matching trả `BLOCKED` với reason
-`SSI_VISIBLE_DEPTH_OBSERVED_SESSION_SECURITY_STATUS_AND_UPDATE_SEMANTICS_REQUIRED`.
-Cần có OBSERVED_SESSION Continuous, trạng thái mã cho phép giao dịch và căn cứ
-sử dụng/cập nhật Quote trước khi cấp thanh khoản. `PLANNED_SESSION` từ lịch và
-`OBSERVED_SESSION` được trả riêng qua API, lịch không xác nhận trạng thái SSI.
-Trong giai đoạn này Quote quan sát không ghi vào execution pool, không cộng
-dồn depth hoặc bổ sung phần đã tiêu thụ. Giá vốn, phí, thuế, NAV và T+2 tiếp tục
-đi qua các service hiện hữu khi execution được phép.
-Không tạo event ID/sequence, không giả định snapshot/delta, không dùng REST,
-Trade hoặc FAKE thay thanh khoản SSI. Chỉ LIMIT trong Continuous thuộc phạm
-vi; Auction và Force Sell Execution tiếp tục `DISABLED`.
+Chưa nâng cấp thì giao dịch vẫn chạy trên 0029, nhưng ẩn lệnh và trạng thái đã đọc/đã xóa chưa dùng được.
 
-REST catalog được chuẩn hóa để hiển thị ICB, nhưng chưa ghi vào Security master:
-response hiện không cung cấp đủ `security_type` và trạng thái active để tạo mới
-bản ghi mà không đặt giá trị mặc định. Index summary REST cũng chưa ghi vào
-`market_index_snapshots`, vì contract trả `tradingDate` nhưng không cung cấp
-`observed_at` cần cho model hiện hữu. Không nội suy timestamp hoặc tự phân loại
-giá đóng cửa.
+**Danh mục VN30 đã xác minh.** File `data_sample/historical_demo/2026-11-27_supplement.sqlite.gz` chứa bảng `constituents` với 30 mã VN30 `verified=1`, hiệu lực 26/11/2025–26/11/2026. Setup giải nén file vào `data/market_data/`; adapter dùng danh sách này để xác nhận danh mục mô phỏng của sáu ngày demo. File cũng chứa tick chỉ số và cờ thị trường sáng 27/11/2026 (ngoài sáu ngày demo nên không dùng để phát lại). File này **không** chứa dữ liệu HNX/UPCOM hay OHLCV.
 
-SSI không fallback sang FAKE. Nếu dữ liệu không có hoặc contract chưa đủ, API/UI
-trả `UNAVAILABLE` hoặc `BLOCKED` kèm lý do. Kiểm tra token hiển thị trạng thái
-`AUTHENTICATED`; trạng thái SSI REST market-data chỉ chuyển sang `CONNECTED` sau
-khi request dữ liệu thành công. WebSocket hiển thị trạng thái kết nối và heartbeat
-của stream được quản lý trong FastAPI lifespan; message bị chặn kèm reason được
-hiển thị mà không lộ payload hoặc token.
+**Sửa lỗi nghiệp vụ trong bản này**
 
-## Các trang Streamlit
+- Lệnh BUY khớp nhưng không hạch toán được ("BUY order and reservation projections are inconsistent"): bước hạch toán đọc lại lệnh trước khi trạng thái khớp được ghi xuống database. Đã ghi trạng thái lệnh trước khi hạch toán.
+- Portfolio Historical không định giá được: `PortfolioValuator` nay lấy giá Trade gần nhất (thiếu Trade thì lấy giá Quote) tại mốc đồng hồ mô phỏng từ adapter SQLite, không sao chép Quote sang database nghiệp vụ. NAV, giá trị thị trường, P&L chưa thực hiện, snapshot, Equity Curve, MDD và tỷ trọng tính được.
+- Slippage Historical: OMS lưu Best Ask (BUY) / Best Bid (SELL) của độ sâu đã xác nhận còn hiệu lực 5 giây lúc tiếp nhận lệnh.
+- Portfolio Return: vốn khởi tạo ghi cùng mốc NAV đầu kỳ không còn bị tính là dòng tiền ngoài.
+- Snapshot trùng thời điểm khi nhiều lệnh khớp cùng một mốc dữ liệu làm NAV Change/MDD không tính được: thời điểm snapshot nay tăng dần 1 micro giây theo thứ tự xử lý.
+- Thêm Giá khớp bình quân tổng hợp (tổng giá trị khớp / tổng KL khớp). Total P&L được ghi rõ là "Tổng P&L trong kỳ" = lãi/lỗ đã thực hiện + thay đổi lãi/lỗ chưa thực hiện giữa mốc NAV đầu và cuối kỳ.
+- Luồng phát lại không còn dừng hẳn khi SQLite tạm khóa ghi; web vẫn phản hồi trong lúc phát.
 
-- **Market Watch:** catalog, ICB, bốn index, securities summary và OHLCV theo API.
-- **Trading Terminal:** lệnh mô phỏng theo contract backend; không gửi lệnh SSI.
-- **Portfolio:** số dư, NAV, holdings, nghĩa vụ và cảnh báo theo API.
-- **Analytics:** kết quả Analytics backend; metric thiếu dữ liệu giữ `UNAVAILABLE`.
-- **Hướng dẫn:** thuật ngữ và tình trạng các tính năng.
+**Giới hạn còn lại**
 
-Frontend chỉ gọi FastAPI, dùng chung HTTPX client theo browser session, không đọc
-SQLite và không polling market tick liên tục. Khi mở trang, hệ thống tự đọc phiên
-mô phỏng hiện có và dữ liệu cần hiển thị. Market Watch ưu tiên cache SQLite; dữ
-liệu SSI mới được đồng bộ qua runtime hiện hữu, không thay cache bằng response
-rỗng. Ngày giao dịch thực tế được giữ riêng với thời điểm nhận dữ liệu.
+- Bộ dữ liệu demo chỉ có 30 mã HOSE thuộc VN30; tab HNX/UPCoM hiển thị trạng thái chưa có dữ liệu cho tới khi bổ sung file dữ liệu tương ứng.
+- OHLCV ngày chỉ có cho sáu ngày demo (04–17/11/2026), không đủ 32 phiên từ 04/10.
+- Khớp lệnh dựa trên ba bước giá quan sát và giao dịch đã ghi nhận, không phải toàn bộ sổ lệnh thật; lệnh chờ chỉ khớp khi dữ liệu có giao dịch chạm hoặc xuyên giá đặt.
+- Tốc độ phát gồm x1, x5, x10. Ở ngày nhiều dữ liệu, tốc độ thực có thể thấp hơn danh nghĩa trên máy yếu; đồng hồ vẫn hiển thị đúng tiến độ đã xử lý.
 
-### Kết nối dữ liệu của 17 chức năng
+## Phạm vi
 
-Market Watch tự nạp bảng giá, chỉ số và danh sách chứng khoán đã lưu. Bảng giá có
-bộ lọc sàn/mã/ICB và phân trang; khi chưa có Trade/Quote, giá tổng hợp phiên đã
-lưu được hiển thị rõ là dữ liệu phiên gần nhất, chỉ dùng hiển thị. Biểu đồ tự tải
-cho mã đang chọn, không quét hoặc gọi REST riêng từng mã toàn thị trường.
+| Trang | Module |
+| --- | --- |
+| Market Watch | 01 Market Watch, 02 Trading Terminal trong mục lệnh, 03 OMS, 04 Matching Engine, 17 Exchange Rule Engine, 18 Trading Session Engine, 20 Trading Restriction |
+| Portfolio | 05 Portfolio Management, 06 Buying Power & Cash, 10 Settlement & Clearing |
+| Execution Analytics | 12 Execution Analytics |
 
-Portfolio và Trading Terminal tự nạp số dư, vị thế, sức mua, reservation, nghĩa
-vụ thanh toán, lệnh và execution qua API theo session/account. Phí và thuế trong
-lịch sử khớp lấy từ nghĩa vụ đã ghi nhận; không tính lại phí. Biểu mẫu sửa/hủy
-lệnh và Stop Loss/Take Profit/Trailing Stop/OCO tuân thủ khóa vận hành hiện có.
+Lệnh mới là BUY hoặc SELL theo giá giới hạn LO, lô chẵn 100 cổ phiếu, trong phiên liên tục. BUY giữ tiền theo giá LO × khối lượng còn lại. SELL giữ chứng khoán đã về có thể bán. Tiền bán và chứng khoán mua chờ thanh toán chưa được tính vào tài sản khả dụng. Giao dịch mới có phí và thuế bằng 0. Bút toán, giá vốn và chi phí cũ giữ nguyên. Reset tạo phiên và tài khoản mới, lưu trữ phiên trước và giữ nghĩa vụ đã phát sinh.
 
-Analytics tự nạp chỉ tiêu và 10 biểu đồ từ performance API. Learning có giải
-thích theo dữ liệu đã ghi nhận thông qua Explanation Engine; không ghi lịch sử
-học tập. Quy tắc sàn, phiên dự kiến và trạng thái mã được trình bày riêng với
-trạng thái thị trường quan sát. Corporate Actions mới có vùng hiển thị trạng
-thái, chưa có API dữ liệu được phép kích hoạt.
+**Khớp lệnh mô phỏng.** Xem chính sách `VISIBLE_DEPTH_SNAPSHOT_AND_TRADE_THROUGH` ở mục Demo VN30. BUY xét mức Ask từ thấp lên cao. SELL xét Bid từ cao xuống thấp. Lệnh cùng nguồn chia sẻ ngân sách thanh khoản theo mã, chiều và giá. Bộ khớp giữ ưu tiên giá–thời gian, hỗ trợ khớp từng phần qua nhiều mức và xác nhận tiêu thụ sau commit. Quote trùng và reconnect không tái cấp lượng đã tiêu thụ. Quote chỉ dùng được khi có căn cứ về đơn vị, định danh, thời gian và cách cập nhật độ sâu. Tuổi nhận tối đa 5 giây theo monotonic clock, độc lập với thời gian nguồn. Độ sâu quan sát không đại diện cho toàn bộ sổ lệnh thật. SDK hiện chưa đủ căn cứ để dùng Quote SSI thực tế cho Matching. Quote và Trade quan sát vẫn có thể hiển thị.
 
-Tài khoản phải dùng cùng nguồn với cấu hình. Nếu phiên hiện có sử dụng nguồn
-khác SSI, ứng dụng thông báo và không tự đổi policy, tạo phiên hoặc ghép dữ liệu.
-Trạng thái trống khác số 0 được backend xác nhận. Chế độ xem giữ Matching,
-Conditional Orders, EOD và Corporate Actions bị khóa; Auction và Force Sell
-Execution không được bật. Không được hiểu giao diện đã nối API là nghiệp vụ
-thực thi đã được mở khóa.
+**Phiên và trạng thái mã.** Khi SSI xác nhận được trạng thái, trạng thái đó và lịch đều phải cho phép khớp. Khi thiếu trạng thái, điều kiện mô phỏng theo lịch hoặc theo mã chỉ được xét nếu đã có dữ liệu giao dịch đủ chuẩn, không có bằng chứng chặn và mã được xác nhận là cổ phiếu. Website phân biệt phiên dự kiến với trạng thái quan sát. Ngoài giờ có thể xem dữ liệu phiên gần nhất trong cache.
 
-## An toàn Git và dữ liệu local
+**T+2 mô phỏng.** Ngày đến hạn là ngày thanh toán hợp lệ thứ hai sau ngày giao dịch, theo lịch VSDC đã nạp. Khi thiếu ngày cần thiết, nghĩa vụ chờ bổ sung lịch. Với nghĩa vụ mới, ưu tiên giờ hoàn tất đã cấu hình. Nếu thiếu, simulator dùng **15:00 Asia/Ho_Chi_Minh** vào ngày đến hạn. Đây là giờ mô phỏng. Nghĩa vụ lịch sử giữ chính sách khi phát sinh. Cập nhật vùng ngày cần dùng bằng CSV có nguồn thông qua chức năng import lịch hiện có trong `finance/policies/trading_calendar.py`. Không cần nạp lại lịch quá khứ để vận hành từ ngày hiện tại.
 
-`.env`, `.venv`, `/data`, `/logs`, backup SQLite, WAL/SHM, private-key files và
-`.local` đã được đưa vào `.gitignore`. `.env.example` chỉ chứa placeholder.
-Không commit database, backup, log, private key hoặc tiến trình runtime. Không
-commit/push hoặc viết lại Git history tự động.
+**Định giá.** NAV = tài sản − nghĩa vụ. Vị thế kinh tế gồm chứng khoán đã mua chờ về và loại chứng khoán đã bán chờ giao. Giá vốn bình quân gia quyền cập nhật khi khớp. Snapshot được ghi theo sự kiện hoặc kiểm tra mỗi 60 giây cho tài khoản hoạt động, chỉ ghi định kỳ khi trạng thái thay đổi. Giá định giá dùng Trade hợp lệ đúng nguồn. Thiếu giá thì NAV có thể chưa khả dụng. Nếu mã có cổ tức, chia tách hoặc quyền mua, NAV và P&L có thể chưa phản ánh quyền kinh tế đó.
 
-`owner_id` là mã scope của session, không phải cơ chế đăng nhập. Chỉ chạy API
-trong môi trường local đáng tin cậy. `SOURCE_MISMATCH` báo nguồn account khác
-nguồn cấu hình; ứng dụng không tự chuyển source. `NEEDS_CALENDAR` báo chưa có
-lịch settlement được xác nhận. Với HTTP 500, xem traceback ở terminal backend;
-không sửa hoặc xóa dữ liệu để làm lỗi biến mất.
+## Cách đọc Execution Analytics
+
+- **NAV Change** = NAV cuối − NAV đầu. **Portfolio Return** = NAV cuối / NAV đầu − 1. Return cần hai mốc hợp lệ, NAV đầu dương và không có dòng tiền ngoài giữa hai mốc.
+- **Fill Rate** = lượng đã khớp / lượng được tiếp nhận, gồm lượng tăng thêm qua sửa lệnh. **Average Fill Price** = tổng giá trị khớp / lượng đã khớp.
+- **Slippage.** BUY dùng giá khớp bình quân trừ Best Ask lúc tiếp nhận. SELL dùng Best Bid lúc tiếp nhận trừ giá khớp bình quân. Slippage VND nhân với lượng khớp. Bps tổng hợp chia tổng Slippage VND cho tổng giá trị tham chiếu của lượng khớp rồi nhân 10.000. Dương là bất lợi. Thiếu mốc tham chiếu thì chưa tính được.
+- **Latency** đo từ OMS tiếp nhận đến lần khớp đầu, trung bình các lần khớp hoặc lần khớp đủ. Các mốc này thuộc simulator.
+- **Realized P&L** của giao dịch mới = doanh thu bán − giá vốn đã bán. **Unrealized P&L** = giá thị trường − giá vốn còn lại. Bút toán đảo được ghi nhận ở kỳ hạch toán đảo. Win Rate và Profit Factor lấy từ các lần đóng vị thế có đủ lịch sử.
+- **Drawdown** đo mức giảm so với đỉnh NAV đã quan sát. Tỷ lệ chỉ tính khi đỉnh dương. Tỷ trọng tiền và từng cổ phiếu dùng snapshot cuối kỳ đủ dữ liệu.
+
+## Cây thư mục
+
+```text
+setup.py / start.py / stop.py
+src/trading_simulator/
+  api/                 FastAPI và adapter SSI
+  app/                 Streamlit, ba trang, thành phần dùng chung
+  config/              cấu hình
+  core/                quy tắc, thị trường, OMS, khớp, danh mục và sức mua
+  data/                chuẩn hóa, repository, SQLite và migrations
+  finance/             Ledger, công thức và lịch có hiệu lực
+  services/            runtime, outbox, settlement, phiên và analytics
+  analytics/           thống kê thực thi và trực quan hóa
+data_sample/           seed quy tắc và dữ liệu lịch có nguồn
+docs/api/              contract Analytics
+```
+
+**Trạng thái** `IMPLEMENTED_NOT_VERIFIED`. Các trạng thái SSI có thể chỉ là quan sát. Kiểm tra revision, phạm vi lịch thanh toán và nguồn dữ liệu trước khi chạy chế độ ghi mô phỏng.
+
+## Demo VN30 từ SQLite
+
+Bản phân phối có dữ liệu chứa sáu file thị trường theo ngày và một file OHLCV/Securities Summary bổ sung. Các file `.sqlite.gz` trong `data_sample/historical_demo/` chỉ chứa dữ liệu thị trường cần cho demo HOSE và hai chỉ số VNINDEX/VN30. Danh mục demo lấy theo từng ngày ghi nhận. Nếu dùng nguồn dữ liệu khác, đặt các file `YYYY-MM-DD.sqlite` và file bổ sung `YYYY-MM-DD_supplement*.sqlite` vào `data/market_data/`, rồi chạy seed lịch sử ở mục **Cấu hình demo**.
+
+Bộ mô phỏng dùng VN30 trên HOSE và hai chỉ số VNINDEX/VN30. Sáu ngày hỗ trợ là **04, 06, 09, 11, 13 và 17/11/2026**. Adapter mở file nguồn ở chế độ chỉ đọc. Mỗi ngày lấy danh mục 30 mã từ phần dữ liệu VN30 cùng ngày. Danh mục quan sát được gắn trạng thái chưa xác minh thành phần chính thức khi thiếu nguồn có hiệu lực.
+
+- **04/11** có Quote REST/EOD và thiếu bảng Trade. Bảng giá vẫn hiển thị được theo mốc. Lịch sử Trade ngày này trống. Các giá trị Quote tổng hợp không tạo giao dịch giả.
+- **06 và 11/11** có Quote từ nhiều luồng REST và WS cùng với bảng Trade.
+- **09, 13 và 17/11** có Quote từ các luồng SSI HOSE/VN30 và có bảng Trade. Những trường trạng thái mã bị trống giữ nguyên trạng thái chưa xác nhận.
+- OHLCV ngày và Securities Summary đọc từ file bổ sung, kể cả bản có hậu tố. Chỉ dùng khoảng **04/10–17/11/2026**. Dữ liệu ngày đang phát chỉ xuất hiện từ 15:00. Tham chiếu, trần, sàn ưu tiên bản ghi static đúng ngày và đúng mốc. REST chỉ bổ sung trường API thực sự có.
+- Cửa sổ phát là **09:00–15:00 giờ Việt Nam**. Trong Market Watch, chọn phát hoặc tạm dừng và tốc độ x1/x5/x10. Nút làm mới đọc đến mốc hiện tại. Lịch sử Trade, chỉ số và biểu đồ dùng dữ liệu thực có sẵn.
+
+Từ thư mục gốc, chạy:
+
+```bash
+python start.py --source SQLITE_HISTORICAL --historical-at 2026-11-13T09:00:00+07:00 --read-only-startup
+```
+
+Lệnh trên dùng để xem demo. Để bắt đầu **phiên tài khoản cơ sở mới với 1 tỷ VND ảo**, dừng ứng dụng bằng `python stop.py` và chạy:
+
+```bash
+python start.py --source SQLITE_HISTORICAL --historical-at 2026-11-13T09:00:00+07:00 --confirm-switch
+```
+
+`--confirm-switch` mở phiên lịch sử mới. Ứng dụng ưu tiên chủ của phiên lịch sử đang hoạt động. Nếu chưa có phiên lịch sử và có nhiều chủ phiên ở các nguồn khác, ứng dụng tạo một phiên lịch sử riêng và giữ nguyên các phiên đó. Nếu có nhiều chủ phiên lịch sử đang hoạt động, ứng dụng mở ở chế độ xem. Khi thay một phiên xác định được chủ, ứng dụng hủy phần lệnh đang chờ, giải phóng giữ chỗ, lưu trữ phiên cũ và giữ lịch sử cùng nghĩa vụ đã phát sinh. Dùng `--historical-at` để chọn một trong sáu ngày. Nếu truyền giờ sau 09:00, lần phát đầu đọc tuần tự từ 09:00 đến mốc đã chọn. Chế độ SQLite dùng đồng hồ riêng và không kết nối SSI.
+
+Để tiếp tục phiên lịch sử đang hoạt động sau khởi động lại, chọn cùng ngày bằng `--historical-at` và bỏ cả hai cờ `--confirm-switch` và `--read-only-startup`. Đồng hồ phục hồi theo mốc đã lưu. Lệnh đang chờ dùng ngân sách thanh khoản đã lưu của phiên đó.
+
+Nếu cần chuyển về nguồn SSI, dừng tiến trình trước rồi chạy `python start.py --source SSI_REALTIME --confirm-switch`. Dùng `--read-only-startup` thay `--confirm-switch` để xem dữ liệu SSI mà không mở phiên mới. Khi SSI mất kết nối, nguồn vẫn là SSI và chỉ hiển thị cache còn lưu trong phạm vi cho phép.
+
+**Chính sách khớp lệnh lịch sử `VISIBLE_DEPTH_SNAPSHOT_AND_TRADE_THROUGH` (phương án C).**
+
+- *Lệnh ăn ngay theo bảng giá (A).* Mỗi Quote đủ điều kiện được coi là ảnh chụp ba bước giá mỗi bên. Khối lượng khả dụng ở một mức = khối lượng đang hiển thị − phần đang giữ chỗ − phần chính phiên mô phỏng đã khớp ở mức đó trong 60 giây mô phỏng gần nhất (dữ liệu ghi lại không phản ánh lệnh của người dùng, nên không mua lặp lại cùng một khối lượng). Mức giá mới xuất hiện được cấp thanh khoản; mức giá biến mất về 0. BUY xét Ask từ thấp lên cao, SELL xét Bid từ cao xuống thấp, có thể khớp nhiều mức và khớp từng phần.
+- *Lệnh chờ theo giao dịch thực tế (B).* Khi dữ liệu có giao dịch ở giá P: lệnh BUY giới hạn L ≥ P (SELL: L ≤ P) đang chờ được khớp tại chính giá L, tối đa bằng khối lượng giao dịch. Nếu P = L, khối lượng đang hiển thị cùng phía tại giá L (hàng đợi phía trước, lấy từ Quote gần nhất và chỉ giảm theo Quote sau) phải được tiêu hết trước; nếu giao dịch xuyên qua giá L, hàng đợi coi như đã hết. Thanh khoản này chỉ tồn tại đến Quote kế tiếp.
+- Khối lượng khớp làm tròn xuống lô 100; chỉ khớp trong phiên liên tục, trong 5 giây mô phỏng kể từ quan sát hợp lệ gần nhất; giá phải đúng bước giá và trong biên độ. Ưu tiên giá–thời gian giữa các lệnh của phiên mô phỏng được giữ nguyên.
+- Đây vẫn là mô phỏng dựa trên dữ liệu quan sát: không có toàn bộ sổ lệnh, thị trường ghi lại không phản ứng với lệnh của người dùng.
+
+**Đơn vị dữ liệu lịch sử.** Theo quy ước do người dùng xác nhận, giá là VND/cổ phiếu, khối lượng Bid/Ask và Trade là số cổ phiếu, hệ số quy đổi bằng 1. Ví dụ, `bid_vol = 800` là 800 cổ phiếu. Cơ sở đơn vị này chỉ áp dụng cho kho demo và độc lập với tài liệu SSI. Luồng SSI realtime giữ nguyên các điều kiện xác nhận.
+
+**Điều kiện khớp lệnh lịch sử.** Mã phải thuộc danh mục mô phỏng VN30 HOSE cùng ngày, có hồ sơ cổ phiếu hoạt động trong danh mục nghiệp vụ, bộ quy tắc có hiệu lực, phiên liên tục đã xác nhận và đủ căn cứ về giá tham chiếu, trần, sàn. Khi thiếu trạng thái mã, hệ thống có thể cho phép theo `SIMULATED_ELIGIBILITY_UNCONFIRMED` nếu các điều kiện kia đều đạt và chưa ghi nhận hạn chế. Trạng thái đình chỉ, hạn chế, mã trạng thái chưa hiểu hoặc bằng chứng xung đột vẫn khóa khớp. Quote cuối ngày và Quote ngoài cửa sổ hợp lệ chỉ dùng để hiển thị.
+
+**Cấu hình demo.** Sau khi database ở revision `0029_scoped_liquidity`, từ thư mục dự án chạy lệnh sau bằng Python của `.venv`.
+
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) "src")
+.\.venv\Scripts\python.exe -m trading_simulator.data.ingestion.business_config_seed --historical-demo
+```
+
+Seed giữ nguyên hồ sơ chứng khoán đã có và nạp các mã HOSE thuộc danh mục mô phỏng VN30 từ static. Bộ quy tắc `HOSE-DEMO-2026-11` gắn nhãn `SIMULATED_RULE_POLICY` và chỉ dùng trong mô phỏng lịch sử. Lịch HOSE/VSDC đủ dữ liệu được tái sử dụng, bao gồm T+2 ngày 19/11 cho giao dịch 17/11.
+
+Quote REST trong phiên và Quote WebSocket có thể cấp ngân sách ban đầu nếu độ sâu, timestamp, phiên và giá đều đạt điều kiện. Chỉ dùng tham chiếu, trần và sàn có bằng chứng đúng mã, đúng ngày, đã có tại thời điểm mô phỏng. Bản REST tải sau phiên chỉ phục vụ hiển thị. Biên độ ±7% chỉ dùng làm giới hạn mô phỏng khi có tham chiếu và trạng thái bình thường được ghi nhận. Mã thiếu trạng thái vẫn cần cặp trần/sàn thực tế để đủ điều kiện.
+
+Mở [Trading Simulator](http://127.0.0.1:8501). Dừng bằng `python stop.py`.

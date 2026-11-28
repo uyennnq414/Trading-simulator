@@ -33,9 +33,6 @@ class SSIDataClient(Protocol):
 
     async def stream_quotes(self, symbols: list[str]) -> AsyncIterator[Mapping[str, object]]: ...
 
-    async def get_corporate_actions(
-        self, *, params: Mapping[str, object] | None = None
-    ) -> object: ...
 
 
 class SSIAuthenticationRuntime(Protocol):
@@ -68,11 +65,6 @@ class FakeSSIAdapter:
             item = self._quotes.get(symbol.upper())
             if item is not None:
                 yield item.model_dump(mode="json")
-
-    async def get_corporate_actions(
-        self, *, params: Mapping[str, object] | None = None
-    ) -> object:
-        return []
 
 
 FakeSSIClient = FakeSSIAdapter
@@ -129,7 +121,7 @@ class RealSSIAdapter:
         self, path: str, *, params: Mapping[str, object] | None = None
     ) -> object:
         normalized_path = _validate_read_path(path)
-        return await self._request(normalized_path, params or {})
+        return await self._request(normalized_path[len(_DATA_PREFIX):], params or {})
 
     async def securities_by_board(
         self, *, symbol: str | None = None, board: str | None = None, index: str | None = None
@@ -201,12 +193,6 @@ class RealSSIAdapter:
             "pageSize": _page_value(page_size, "page_size"),
         }
         return await self._request("ohlc", params)
-
-    async def get_corporate_actions(
-        self, *, params: Mapping[str, object] | None = None
-    ) -> object:
-        """Keep the existing corporate-action read path explicit and dormant by default."""
-        return await self.get("/api/v3/data/corporateActions", params=params)
 
     async def stream_raw_market_data(
         self, subscribe_message: Mapping[str, object]

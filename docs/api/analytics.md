@@ -1,24 +1,11 @@
-# API hiệu suất Portfolio Snapshot
+# Execution Analytics API
 
-`GET /analytics/sessions/{session_id}/accounts/{account_id}/performance` trả
-snapshot danh mục đã lưu trong khoảng `[period_start, period_end)`. Các trang
-snapshot được sắp xếp tăng dần theo `(snapshot_at, snapshot_id)`. Tổng số lượng
-và Beginning/Ending NAV đại diện cho toàn khoảng truy vấn, không chỉ trang hiện
-tại. Hệ thống không nội suy, thay thế, gộp hoặc tính lại snapshot.
+`GET /analytics/sessions/{session_id}/accounts/{account_id}/performance`
 
-`nav_change_vnd` bằng `ending_nav - beginning_nav`, đơn vị integer VND. Chỉ số
-này không phải lợi nhuận đầu tư hoặc Portfolio Return. Nạp/rút tiền có thể làm
-NAV thay đổi; endpoint không phân loại dòng tiền hoặc tính return. Timestamp trùng,
-timestamp sai và NAV đầu/cuối không hợp lệ làm NAV Change thành unavailable; API
-trả reason tương ứng. NAV bằng 0 hoặc âm được chấp nhận nếu khớp giá trị tài
-sản/nghĩa vụ đã lưu.
+Truyền `period_start`, `period_end` có timezone, `limit` và `cursor` nếu có. Kỳ truy vấn theo khoảng nửa mở. Account phải thuộc session; có thể đọc session đang hoạt động và phiên lưu trữ. Cursor chỉ phân trang snapshot. NAV đầu/cuối, Return, MDD và thống kê lệnh lấy trên toàn khoảng.
 
-Mỗi request đọc scope, summary, hai mốc và trang snapshot trong cùng một
-transaction SQLite. Tính nhất quán được bảo đảm bên trong request đó. Cursor
-không đóng băng tập snapshot giữa nhiều HTTP request: nếu snapshot thay đổi giữa
-các lần tải trang thì total và summary cũng có thể thay đổi. Cursor chỉ xác định
-vị trí trang tiếp theo, không phải token snapshot database hay watermark thời gian
-tạo dữ liệu.
+Response trả chuỗi NAV, trạng thái chất lượng, số snapshot, NAV Change, Portfolio Return, Drawdown, P&L, tỷ trọng, thống kê episode và `execution_metrics`. Các giá trị Decimal serialize dưới dạng chuỗi. Giá trị thiếu là `null`. Chi tiết lệnh phục vụ hiển thị được giới hạn 100 dòng; số tổng hợp dùng toàn bộ tập lệnh đủ điều kiện.
 
-Endpoint không đánh giá stale observation hoặc khoảng trống thời gian; các mục
-này được ghi `NOT_EVALUATED` trong `data_issues`.
+`execution_metrics` dùng ngày tiếp nhận để chọn tập lệnh, lấy trạng thái hiện tại của lệnh và chỉ tính các lần khớp trước cuối kỳ. Lệnh hủy sau khớp một phần vẫn có execution. Số lệnh từ chối phản ánh lệnh REJECTED có bản ghi. Lỗi validation trước khi ghi lệnh chưa được lưu thành lệnh REJECTED.
+
+Ngày giờ nguồn và dữ liệu cache không thay thế bằng chứng giao dịch. Thiếu lịch sử điều chỉnh khối lượng hoặc mốc Slippage thì chỉ tiêu tương ứng không có giá trị.

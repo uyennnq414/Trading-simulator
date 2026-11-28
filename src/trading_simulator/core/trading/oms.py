@@ -119,6 +119,7 @@ class OrderManagementSystem:
                     "quantity": order.quantity,
                     "limit_price": str(order.limit_price) if order.limit_price is not None else "",
                 },
+                at=order.priority_timestamp,
             )
             return order
 
@@ -198,6 +199,7 @@ class OrderManagementSystem:
         limit_price: int | None,
         retain_priority: bool,
         idempotency_key: str,
+        at: datetime | None = None,
     ) -> ManagedOrder:
         fingerprint = (order_id, quantity, limit_price, retain_priority)
         with self._lock:
@@ -220,7 +222,7 @@ class OrderManagementSystem:
             if not retain_priority:
                 self._sequence += 1
                 order.sequence_number = self._sequence
-                order.priority_timestamp = datetime.now(UTC)
+                order.priority_timestamp = at or datetime.now(UTC)
             if old_quantity != quantity or old_price != limit_price:
                 order.priority_revision += 1
             self._mutation_keys[idempotency_key] = (fingerprint, order_id)
@@ -234,10 +236,11 @@ class OrderManagementSystem:
                     "limit_price": str(limit_price) if limit_price is not None else "",
                     "retain_priority": retain_priority,
                 },
+                at=at,
             )
             return order
 
-    def cancel_order(self, order_id: UUID, *, idempotency_key: str) -> ManagedOrder:
+    def cancel_order(self, order_id: UUID, *, idempotency_key: str, at: datetime | None = None) -> ManagedOrder:
         fingerprint = (order_id, "CANCEL")
         with self._lock:
             duplicate = self._mutation_keys.get(idempotency_key)
@@ -250,7 +253,10 @@ class OrderManagementSystem:
             self._unindex_active(order)
             order.priority_revision += 1
             self._mutation_keys[idempotency_key] = (fingerprint, order_id)
-            self._append_event(order, "CANCELED", idempotency_key, {})
+            self._append_event(
+                order, "CANCELED", idempotency_key, {"cancelled_quantity": order.quantity - order.executed_quantity},
+                at=at,
+            )
             return order
 
     def record_execution(self, execution: Execution) -> bool:
@@ -280,6 +286,7 @@ class OrderManagementSystem:
                 "EXECUTION_RECORDED",
                 str(execution.execution_id),
                 {"execution_id": str(execution.execution_id), "quantity": execution.quantity},
+                at=execution.executed_at,
             )
             return True
 
@@ -349,6 +356,8 @@ class OrderManagementSystem:
         event_type: str,
         idempotency_key: str,
         details: dict[str, str | int | bool],
+        *,
+        at: datetime | None = None,
     ) -> None:
         event_id = uuid4()
         if event_id in self._event_ids:
@@ -358,7 +367,7 @@ class OrderManagementSystem:
             order_event_id=event_id,
             order_id=order.order_id,
             event_type=event_type,
-            occurred_at=datetime.now(UTC),
+            occurred_at=at or datetime.now(UTC),
             idempotency_key=idempotency_key,
             details=details,
         )

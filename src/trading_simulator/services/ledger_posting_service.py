@@ -11,12 +11,9 @@ from sqlalchemy.orm import Session
 from trading_simulator.config.constants import OrderType
 from trading_simulator.config.settings import ConfigError
 from trading_simulator.core.finance.cash_reservation import CashReservationService
-from trading_simulator.core.portfolio.portfolio_valuation import PortfolioValuator
-from trading_simulator.core.risk.margin_manager import MarginAssessment, MarginManager
-from trading_simulator.core.risk.risk_monitor import RiskMonitor
+from trading_simulator.core.portfolio.portfolio_snapshot import PortfolioSnapshotManager
 from trading_simulator.data.database.models import (
     CashAdvance,
-    CashAdvanceAudit,
     CashBalance,
     CashLedgerEntry,
     ExecutionAccounting,
@@ -27,7 +24,6 @@ from trading_simulator.data.database.models import (
     Order,
     PortfolioPosition,
     PositionEpisode,
-    RiskAssessment,
     SecuritiesLedgerEntry,
     SettlementAudit,
     SettlementObligation,
@@ -45,9 +41,9 @@ from trading_simulator.data.database.models import (
 )
 from trading_simulator.finance.calculations.average_cost import (
     average_cost_after_purchase,
+    average_cost_for_position,
     cost_basis_vnd,
 )
-from trading_simulator.finance.calculations.profit_loss import realized_profit_loss_vnd
 from trading_simulator.finance.ledger.cash_ledger import CashLedger
 from trading_simulator.finance.ledger.ledger_entries import (
     CashEntryCommand,
@@ -111,8 +107,8 @@ class LedgerPostingService:
         if not self._session.in_transaction():
             raise ConfigError("Account opening requires an active database transaction.")
         normalized_type = account_type.upper()
-        if normalized_type not in {"CASH", "MARGIN"}:
-            raise ValueError("Account type must be CASH or MARGIN.")
+        if normalized_type != "CASH":
+            raise ValueError("Only CASH accounts can be opened.")
         timestamp = opened_at or self._clock()
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("Account opening time must include a timezone.")
@@ -144,6 +140,7 @@ class LedgerPostingService:
                 owner_id=owner_id,
                 simulation_session_id=simulation_session_id,
                 account_type=normalized_type,
+                created_at=timestamp,
             )
         )
         self._session.flush()
@@ -162,6 +159,7 @@ class LedgerPostingService:
                 amount_vnd=policy.initial_cash_vnd,
                 entry_type="INITIAL_CAPITAL",
                 idempotency_key=f"initial-capital:{account_id}:{policy.policy_version}",
+                occurred_at=timestamp,
             )
         )
         self._append_journal(
@@ -171,17 +169,19 @@ class LedgerPostingService:
             idempotency_key=f"account-opening:{account_id}:{policy.policy_version}",
             profile_id=policy.profile_id,
             policy_version=policy.policy_version,
+            at=timestamp,
             lines=(
                 ("CASH", policy.initial_cash_vnd, 0),
                 ("PAID_IN_CAPITAL", 0, policy.initial_cash_vnd),
             ),
         )
+        self._snapshot_after_posting(account_id, f"opening:{account_id}", at=timestamp)
         return account_id
 
     def stage_execution(
         self, session: Session, execution: Execution, *, source: str | None = None
     ) -> None:
-        """Stage a fill's fees, obligations, positions, and journal in the caller's transaction."""
+        """Stage a fee-free fill, obligations, positions and journal in the same transaction."""
         if session is not self._session or not session.in_transaction():
             raise ConfigError("Execution posting must share the recorder's database transaction.")
         if execution.executed_at.tzinfo is None or execution.executed_at.utcoffset() is None:
@@ -225,6 +225,8 @@ class LedgerPostingService:
         )
         if simulation_session is None or simulation_session.status != "ACTIVE":
             raise ConfigError("Cannot post executions for an archived simulation session.")
+        if account.account_type != "CASH" or not account.is_active:
+            raise ConfigError("New executions require an active CASH account.")
         if order.account_id != execution.account_id or order.symbol != execution.symbol.upper():
             raise ConfigError("Execution does not match its persisted order and account.")
 
@@ -251,39 +253,31 @@ class LedgerPostingService:
                 order.order_id,
                 execution_quantity=execution.quantity,
             )
-            fee = policy.fee_vnd(
-                gross,
-                policy.buy_fee_rate,
-                minimum_fee_vnd=policy.minimum_fee_vnd,
-            )
-            tax = 0
-            cash_funded, margin_funded = self._reserve_purchase_funding(
-                account=account,
-                balance=balance,
-                symbol=execution.symbol.upper(),
-                total_due=gross + fee,
-                policy=policy,
-            )
+            available_cash = balance.balance_vnd - balance.reserved_vnd - balance.order_reserved_vnd
+            if available_cash < gross:
+                raise ConfigError("Insufficient available cash for execution.")
+            cash_funded, margin_funded = gross, 0
+            balance.reserved_vnd += cash_funded
             reservation_service.finish_buy_execution(
                 order_reservation,
                 account_id=execution.account_id,
                 symbol=execution.symbol.upper(),
                 order_type=OrderType(order.order_type),
                 remaining_quantity=order.quantity - order.executed_quantity,
-                actual_fee_vnd=fee,
+                actual_fee_vnd=0,
                 policy=policy,
             )
             position = self._get_or_create_position(
                 execution.account_id, execution.symbol.upper()
             )
             economic_quantity_before = position.quantity + position.pending_quantity
-            position.average_cost = average_cost_after_purchase(
-                current_quantity=economic_quantity_before,
-                current_average_cost=Decimal(position.average_cost),
-                purchase_quantity=execution.quantity,
-                purchase_value_vnd=gross + fee,
+            prior_cost = cost_basis_vnd(
+                economic_quantity_before, Decimal(position.average_cost), rounding_mode=policy.rounding_mode,
+            )
+            remaining_cost_vnd = prior_cost + gross
+            position.average_cost = average_cost_for_position(
+                economic_quantity_before + execution.quantity, remaining_cost_vnd,
                 rounding_mode=policy.rounding_mode,
-                precision=34,
             )
             position.pending_quantity += execution.quantity
             self._securities_ledger.append(
@@ -293,20 +287,12 @@ class LedgerPostingService:
                     quantity=execution.quantity,
                     entry_type="BUY_PENDING",
                     idempotency_key=f"execution:{execution.execution_id}:securities",
+                    occurred_at=trade_time,
                     reference_id=execution.execution_id,
                 )
             )
-            lines = [("SECURITIES_PENDING", gross, 0)]
-            self._line(lines, "TRADING_FEE_EXPENSE", fee, 0)
-            lines.append(("TRADE_PAYABLE", 0, gross + fee))
-            net = gross + fee
+            lines = [("SECURITIES_PENDING", gross, 0), ("TRADE_PAYABLE", 0, gross)]
         elif side == "SELL":
-            fee = policy.fee_vnd(
-                gross,
-                policy.sell_fee_rate,
-                minimum_fee_vnd=policy.minimum_fee_vnd,
-            )
-            tax = policy.fee_vnd(gross, policy.transfer_tax_rate)
             position = self._locked_position(execution.account_id, execution.symbol.upper())
             if position is None:
                 raise ConfigError("Sell execution has no portfolio position.")
@@ -316,7 +302,7 @@ class LedgerPostingService:
                 symbol=execution.symbol.upper(),
                 quantity=execution.quantity,
                 remaining_quantity=order.quantity - order.executed_quantity,
-                actual_fee_vnd=fee,
+                actual_fee_vnd=0,
                 policy=policy,
             )
             remaining_quantity = position.quantity - execution.quantity
@@ -328,15 +314,22 @@ class LedgerPostingService:
                 raise ConfigError(
                     "SELL execution exceeds settled, unreserved securities quantity."
                 )
-            cost_basis = cost_basis_vnd(
-                execution.quantity,
-                Decimal(position.average_cost),
-                rounding_mode=policy.rounding_mode,
+            prior_cost = cost_basis_vnd(
+                economic_quantity_before, Decimal(position.average_cost), rounding_mode=policy.rounding_mode,
             )
+            cost_basis = (
+                prior_cost if execution.quantity == economic_quantity_before
+                else min(prior_cost, cost_basis_vnd(
+                    execution.quantity, Decimal(position.average_cost), rounding_mode=policy.rounding_mode,
+                ))
+            )
+            remaining_cost_vnd = prior_cost - cost_basis
             position.quantity -= execution.quantity
             position.pending_delivery_quantity += execution.quantity
-            if position.quantity + position.pending_quantity == 0:
-                position.average_cost = Decimal(0)
+            position.average_cost = average_cost_for_position(
+                position.quantity + position.pending_quantity, remaining_cost_vnd,
+                rounding_mode=policy.rounding_mode,
+            )
             self._securities_ledger.append(
                 SecuritiesEntryCommand(
                     account_id=execution.account_id,
@@ -344,29 +337,17 @@ class LedgerPostingService:
                     quantity=-execution.quantity,
                     entry_type="SELL_TRADE",
                     idempotency_key=f"execution:{execution.execution_id}:securities",
+                    occurred_at=trade_time,
                     reference_id=execution.execution_id,
                 )
             )
-            net = gross - fee - tax
-            if net < 0:
-                raise ConfigError("Execution fees and tax exceed sale proceeds.")
             lines = [("TRADE_RECEIVABLE", gross, 0)]
             self._line(lines, "SECURITIES_AVAILABLE", 0, cost_basis)
-            self._line(lines, "TRADING_FEE_EXPENSE", fee, 0)
-            self._line(lines, "TRADING_FEE_PAYABLE", 0, fee)
-            self._line(lines, "TRANSFER_TAX_EXPENSE", tax, 0)
-            self._line(lines, "TRANSFER_TAX_PAYABLE", 0, tax)
-            realized_pnl = realized_profit_loss_vnd(
-                gross_value_vnd=gross,
-                fee_vnd=fee,
-                tax_vnd=tax,
-                cost_basis_vnd=cost_basis,
-            )
-            realized_before_fees = gross - cost_basis
-            if realized_before_fees > 0:
-                lines.append(("REALIZED_GAIN", 0, realized_before_fees))
-            elif realized_before_fees < 0:
-                lines.append(("REALIZED_LOSS", -realized_before_fees, 0))
+            realized_pnl = gross - cost_basis
+            if realized_pnl > 0:
+                lines.append(("REALIZED_GAIN", 0, realized_pnl))
+            elif realized_pnl < 0:
+                lines.append(("REALIZED_LOSS", -realized_pnl, 0))
             cash_funded = 0
             margin_funded = 0
         else:
@@ -377,6 +358,7 @@ class LedgerPostingService:
             reference_type="EXECUTION",
             reference_id=execution.execution_id,
             idempotency_key=f"execution:{execution.execution_id}",
+            at=trade_time,
             profile_id=policy.profile_id,
             policy_version=policy.policy_version,
             lines=tuple(lines),
@@ -402,9 +384,9 @@ class LedgerPostingService:
             side=side,
             quantity=execution.quantity,
             gross_value_vnd=gross,
-            fee_vnd=fee,
-            tax_vnd=tax,
-            net_value_vnd=net,
+            fee_vnd=0,
+            tax_vnd=0,
+            net_value_vnd=gross,
             realized_pnl_vnd=realized_pnl,
             cost_basis_recorded_at_execution=(side == "BUY"),
             cash_funded_vnd=cash_funded,
@@ -414,17 +396,13 @@ class LedgerPostingService:
             calendar_version=policy.settlement_calendar_version,
             status="PENDING" if due_date is not None else "NEEDS_CALENDAR",
             idempotency_key=f"settlement:{execution.execution_id}",
+            created_at=trade_time,
             profile_id=policy.profile_id,
             policy_version=policy.policy_version,
         )
         session.add(obligation)
         session.flush()
         economic_quantity_after = position.quantity + position.pending_quantity
-        remaining_cost_vnd = cost_basis_vnd(
-            economic_quantity_after,
-            Decimal(position.average_cost),
-            rounding_mode=policy.rounding_mode,
-        )
         session.add(
             ExecutionAccounting(
                 execution_id=execution.execution_id,
@@ -435,9 +413,9 @@ class LedgerPostingService:
                 side=side,
                 quantity=execution.quantity,
                 gross_value_vnd=gross,
-                buy_fee_vnd=fee if side == "BUY" else 0,
-                sell_fee_vnd=fee if side == "SELL" else 0,
-                sell_tax_vnd=tax,
+                buy_fee_vnd=0,
+                sell_fee_vnd=0,
+                sell_tax_vnd=0,
                 cogs_vnd=cost_basis if side == "SELL" else 0,
                 realized_pnl_vnd=realized_pnl,
                 remaining_cost_vnd=remaining_cost_vnd,
@@ -490,6 +468,13 @@ class LedgerPostingService:
             execution_id=execution.execution_id,
             episode_id=episode.episode_id,
         ))
+        session.add(SettlementAudit(
+            settlement_id=obligation.settlement_id,
+            event_type="SIMULATED_SETTLEMENT",
+            reason="Use configured completion time, or 15:00 Asia/Ho_Chi_Minh on T+2.",
+            idempotency_key=f"settlement:{obligation.settlement_id}:simulated-v1",
+            occurred_at=trade_time,
+        ))
         event_type = "SCHEDULED" if due_date is not None else "NEEDS_CALENDAR"
         session.add(
             SettlementAudit(
@@ -508,13 +493,17 @@ class LedgerPostingService:
             )
         )
         session.flush()
+        self._snapshot_after_posting(execution.account_id, f"execution:{execution.execution_id}", at=trade_time)
 
-    def schedule_pending_settlements(self, *, as_of: date, page_size: int = 100) -> int:
+    def schedule_pending_settlements(
+        self, *, as_of: date, page_size: int = 100, historical_session_id: UUID | None = None,
+    ) -> int:
         """Schedule one bounded page; per-obligation writes are O(log N) each."""
         if self._session.in_transaction():
             raise ConfigError("Settlement scheduling requires a clean database session.")
         if page_size <= 0:
             raise ValueError("Settlement page size must be positive.")
+        scope = self._settlement_scope(historical_session_id)
         candidates = self._session.execute(
                 select(
                     SettlementObligation.settlement_id,
@@ -525,6 +514,7 @@ class LedgerPostingService:
                 .where(
                     SettlementObligation.status == "NEEDS_CALENDAR",
                     SettlementObligation.trade_date <= as_of,
+                    scope,
                 )
                 .order_by(
                     SettlementObligation.trade_date,
@@ -592,7 +582,16 @@ class LedgerPostingService:
                 scheduled += 1
         return scheduled
 
-    def settle_due(self, *, as_of: date, page_size: int = 100) -> int:
+    def _settlement_scope(self, historical_session_id: UUID | None):
+        if historical_session_id is None:
+            return SettlementObligation.profile_id != "SQLITE_HISTORICAL"
+        return (SettlementObligation.profile_id == "SQLITE_HISTORICAL") & SettlementObligation.account_id.in_(
+            select(SimulationAccount.account_id).where(
+                SimulationAccount.simulation_session_id == historical_session_id,
+            )
+        )
+
+    def settle_due(self, *, as_of: date, page_size: int = 100, historical_session_id: UUID | None = None) -> int:
         """Settle a bounded candidate page in atomic per-obligation transactions.
 
         Start with the indexed due-date range and examine C candidate rows to find
@@ -620,6 +619,28 @@ class LedgerPostingService:
             (SettlementObligation.due_date < local_now.date())
             | (confirmed_time <= local_now.time().isoformat(timespec="microseconds")),
         ).correlate(SettlementObligation).exists()
+        simulated = select(1).select_from(SettlementAudit).where(
+            SettlementAudit.settlement_id == SettlementObligation.settlement_id,
+            SettlementAudit.event_type == "SIMULATED_SETTLEMENT",
+        ).correlate(SettlementObligation).exists()
+        configured_completion = select(1).select_from(SystemConfig).where(
+            SystemConfig.config_key == SettlementCalendarManager.CONFIG_KEY,
+            SystemConfig.effective_from <= SettlementObligation.due_date,
+            SystemConfig.effective_to.is_(None)
+            | (SystemConfig.effective_to >= SettlementObligation.due_date),
+            func.length(func.trim(SystemConfig.source_reference)) > 0,
+            func.time(confirmed_time).is_not(None),
+        ).correlate(SettlementObligation).exists()
+        legacy_advance = select(CashAdvance.advance_id).where(
+            CashAdvance.settlement_id == SettlementObligation.settlement_id,
+            CashAdvance.status == "OPEN",
+        ).correlate(SettlementObligation).exists()
+        completion_ready = confirmed_completion | (
+            simulated & ~configured_completion & (
+                (SettlementObligation.due_date < local_now.date())
+                | (local_now.time().isoformat(timespec="seconds") >= "15:00:00")
+            )
+        )
         candidates = self._session.execute(
                 select(
                     SettlementObligation.settlement_id,
@@ -631,7 +652,10 @@ class LedgerPostingService:
                 .where(
                     SettlementObligation.status == "PENDING",
                     SettlementObligation.due_date <= min(as_of, local_now.date()),
-                    confirmed_completion,
+                    completion_ready,
+                    SettlementObligation.margin_funded_vnd == 0,
+                    ~legacy_advance,
+                    self._settlement_scope(historical_session_id),
                 )
                 .order_by(
                     SettlementObligation.due_date,
@@ -650,21 +674,6 @@ class LedgerPostingService:
                 policies[key] = self._policies.get_policy(profile_id, as_of=trade_date)
             except ConfigError as exc:
                 policies[key] = exc
-        advances_by_settlement: dict[UUID, list[CashAdvance]] = {}
-        if candidates:
-            settlement_ids = [candidate[0] for candidate in candidates]
-            advances = list(
-                self._session.scalars(
-                    select(CashAdvance)
-                    .where(
-                        CashAdvance.settlement_id.in_(settlement_ids),
-                        CashAdvance.status == "OPEN",
-                    )
-                    .order_by(CashAdvance.settlement_id, CashAdvance.credited_at)
-                )
-            )
-            for advance in advances:
-                advances_by_settlement.setdefault(advance.settlement_id, []).append(advance)
         self._session.commit()
 
         settled = 0
@@ -680,6 +689,14 @@ class LedgerPostingService:
             policy = policy_or_error
             if not policy.automatic_settlement:
                 continue
+            if (
+                calendar_version is None
+                or policy.settlement_calendar_version != calendar_version
+                or policy.settlement_date(trade_date, policy.cash_settlement_business_days) != due_date
+                or policy.settlement_date(trade_date, policy.securities_settlement_business_days) != due_date
+            ):
+                # Do not redate a pending obligation or settle an unverified T+2 date.
+                continue
             try:
                 def settle_one_transaction(_: Session) -> bool:
                     claimed = self._session.execute(
@@ -689,7 +706,9 @@ class LedgerPostingService:
                             SettlementObligation.status == "PENDING",
                             SettlementObligation.due_date == due_date,
                             SettlementObligation.calendar_version == calendar_version,
-                            confirmed_completion,
+                            completion_ready,
+                            SettlementObligation.margin_funded_vnd == 0,
+                            ~legacy_advance,
                         )
                         .values(status="PROCESSING")
                     )
@@ -704,12 +723,9 @@ class LedgerPostingService:
                         raise ConfigError("Claimed settlement obligation disappeared.")
                     obligation.attempt_count += 1
                     attempt_number = obligation.attempt_count
-                    self._settle_one(
-                        obligation,
-                        policy,
-                        advances_by_settlement.get(settlement_id, []),
-                    )
+                    self._settle_one(obligation, policy)
                     self._validate_settlement_consistency(obligation)
+                    self._snapshot_after_posting(obligation.account_id, f"settlement:{settlement_id}", at=self._clock())
                     self._session.add(
                         SettlementAudit(
                             settlement_id=settlement_id,
@@ -772,18 +788,6 @@ class LedgerPostingService:
 
         retry_idempotent_transaction_body(self._session, record_once)
 
-    def advance_sale_receivable(
-        self,
-        settlement_id: UUID,
-        amount_vnd: int,
-        *,
-        idempotency_key: str,
-        credited_at: datetime | None = None,
-    ) -> UUID:
-        """Reject legacy cash advances; sale receivables are unavailable until settlement."""
-        raise ConfigError(
-            "Sale receivables cannot be advanced before settlement in the simulator."
-        )
     def reverse_unsettled_execution(
         self, execution_id: UUID, *, reason: str, evidence_reference: str
     ) -> UUID:
@@ -907,53 +911,39 @@ class LedgerPostingService:
             position = self._locked_position(obligation.account_id, obligation.symbol)
             if position is None:
                 raise ConfigError("Execution reversal is missing its portfolio projection.")
-            if obligation.side == "BUY" and obligation.cost_basis_recorded_at_execution:
+            policy = self._policies.get_policy(obligation.profile_id, as_of=obligation.trade_date)
+            quantity_before = position.quantity + position.pending_quantity
+            cost_before = cost_basis_vnd(
+                quantity_before, Decimal(position.average_cost), rounding_mode=policy.rounding_mode,
+            )
+            if obligation.side == "BUY":
+                if not obligation.cost_basis_recorded_at_execution:
+                    raise ConfigError("Legacy buy reversal requires verified cost-basis evidence.")
+                if position.pending_quantity < obligation.quantity:
+                    raise ConfigError("Buy reversal exceeds the pending quantity.")
+                position.pending_quantity -= obligation.quantity
                 if (
                     balance.reserved_vnd < obligation.cash_funded_vnd
                     or balance.reserved_margin_vnd < obligation.margin_funded_vnd
-                    or position.pending_quantity < obligation.quantity
                 ):
-                    raise ConfigError("Buy reversal exceeds its reserved or pending quantities.")
+                    raise ConfigError("Buy reversal exceeds the reserved funding.")
                 balance.reserved_vnd -= obligation.cash_funded_vnd
                 balance.reserved_margin_vnd -= obligation.margin_funded_vnd
+                cost_before -= obligation.gross_value_vnd + obligation.fee_vnd
             elif obligation.side == "SELL":
                 if position.pending_delivery_quantity < obligation.quantity:
-                    raise ConfigError(
-                        "Sell reversal exceeds its pending delivery quantity."
-                    )
+                    raise ConfigError("Sell reversal exceeds the pending delivery quantity.")
                 position.quantity += obligation.quantity
                 position.pending_delivery_quantity -= obligation.quantity
-            position.pending_quantity -= (
-                obligation.quantity if obligation.side == "BUY" else 0
-            )
-            from decimal import localcontext
-
-            economic_quantity = position.quantity + position.pending_quantity
-            if obligation.side == "BUY":
-                cost_removed = obligation.gross_value_vnd + obligation.fee_vnd
-                with localcontext() as context:
-                    context.prec = 34
-                    remaining_cost = (
-                        Decimal(position.average_cost)
-                        * Decimal(economic_quantity + obligation.quantity)
-                        - Decimal(cost_removed)
-                    )
-                    if remaining_cost < 0:
-                        raise ConfigError("Buy reversal would make remaining cost basis negative.")
-                    position.average_cost = (
-                        remaining_cost / Decimal(economic_quantity)
-                        if economic_quantity
-                        else Decimal(0)
-                    )
+                cost_before += reversed_cost_vnd
             else:
-                restored_quantity = economic_quantity + obligation.quantity
-                with localcontext() as context:
-                    context.prec = 34
-                    restored_cost = (
-                        Decimal(position.average_cost) * Decimal(economic_quantity)
-                        + Decimal(reversed_cost_vnd)
-                    )
-                    position.average_cost = restored_cost / Decimal(restored_quantity)
+                raise ConfigError("Execution reversal requires a valid side.")
+            if cost_before < 0:
+                raise ConfigError("Execution reversal would make the remaining cost negative.")
+            position.average_cost = average_cost_for_position(
+                position.quantity + position.pending_quantity, cost_before,
+                rounding_mode=policy.rounding_mode,
+            )
 
             original_security = self._session.scalar(
                 select(SecuritiesLedgerEntry).where(
@@ -992,6 +982,7 @@ class LedgerPostingService:
                         episode.outcome = None
             obligation.status = "REVERSED"
             self._session.flush()
+            self._snapshot_after_posting(original.account_id, f"reversal:{reversal_id}", at=self._clock())
             return reversal_id
 
     def reverse_posted_journal(
@@ -1110,103 +1101,19 @@ class LedgerPostingService:
                 )
             )
             self._session.flush()
+            self._snapshot_after_posting(original.account_id, f"reversal:{reversal_id}", at=self._clock())
             return reversal_id
-
-    def assess_margin(self, account_id: UUID, *, as_of: date | None = None) -> MarginAssessment:
-        if self._session.in_transaction():
-            raise ConfigError("Margin assessment requires a clean database session.")
-        with self._session.begin():
-            account = self._session.get(SimulationAccount, account_id)
-            balance = self._session.get(CashBalance, account_id)
-            if account is None or balance is None:
-                raise KeyError(f"Unknown simulation account {account_id}.")
-            if account.account_type != "MARGIN":
-                raise ConfigError("Margin assessment is only valid for a margin account.")
-            policy = self._policy_for_account(account, as_of or date.today())
-            collateral = MarginManager.eligible_collateral(
-                cash_vnd=balance.balance_vnd,
-                positions=self._marked_positions(account_id, policy),
-                policy=policy,
-            )
-            return MarginManager.assess(
-                collateral,
-                balance.margin_debt_vnd
-                + balance.reserved_margin_vnd
-                + balance.order_reserved_margin_vnd,
-                policy,
-            )
-
-    def accrue_margin_interest(self, account_id: UUID, *, accrual_date: date) -> int:
-        if self._session.in_transaction():
-            raise ConfigError("Margin interest accrual requires a clean database session.")
-        return retry_idempotent_transaction_body(
-            self._session,
-            lambda: self._accrue_margin_interest_once(account_id, accrual_date),
-        )
-
-    def _accrue_margin_interest_once(self, account_id: UUID, accrual_date: date) -> int:
-        with self._session.begin():
-            account = self._session.scalar(
-                select(SimulationAccount)
-                .where(SimulationAccount.account_id == account_id)
-                .with_for_update()
-            )
-            balance = self._locked_balance(account_id)
-            if account is None or account.account_type != "MARGIN":
-                raise ConfigError("Margin interest is only valid for a margin account.")
-            policy = self._policy_for_account(account, accrual_date)
-            interest = MarginManager.daily_interest_vnd(balance.margin_debt_vnd, policy)
-            if interest == 0:
-                return 0
-            reference_id = uuid5(NAMESPACE_URL, f"margin-interest:{account_id}:{accrual_date}")
-            idempotency_key = f"margin-interest:{account_id}:{accrual_date}"
-            existing = self._session.scalar(
-                select(LedgerJournal).where(LedgerJournal.idempotency_key == idempotency_key)
-            )
-            if existing is not None:
-                return int(
-                    self._session.scalar(
-                        select(func.sum(LedgerPosting.debit_vnd)).where(
-                            LedgerPosting.journal_id == existing.journal_id,
-                            LedgerPosting.account_code == "MARGIN_INTEREST_EXPENSE",
-                        )
-                    )
-                    or 0
-                )
-            self._append_journal(
-                account_id=account_id,
-                reference_type="MARGIN_INTEREST",
-                reference_id=reference_id,
-                idempotency_key=idempotency_key,
-                profile_id=policy.profile_id,
-                policy_version=policy.policy_version,
-                lines=(
-                    ("MARGIN_INTEREST_EXPENSE", interest, 0),
-                    ("MARGIN_DEBT", 0, interest),
-                ),
-            )
-            balance.margin_debt_vnd += interest
-            self._record_margin_risk_assessment(
-                account_id=account_id,
-                reference_type="MARGIN_INTEREST",
-                reference_id=reference_id,
-                policy=policy,
-            )
-            return interest
 
     def _settle_one(
         self,
         obligation: SettlementObligation,
         policy: SimulationPolicy,
-        advances: Sequence[CashAdvance] = (),
     ) -> None:
         balance = self._locked_balance(obligation.account_id)
         settled_at = self._clock()
         if settled_at.tzinfo is None or settled_at.utcoffset() is None:
             raise ConfigError("Settlement timestamp must include a timezone.")
         if obligation.side == "BUY":
-            if advances:
-                raise ConfigError("Cash advances are only valid against sale receivables.")
             if (
                 balance.reserved_vnd < obligation.cash_funded_vnd
                 or balance.balance_vnd < obligation.cash_funded_vnd
@@ -1223,6 +1130,7 @@ class LedgerPostingService:
                     amount_vnd=-obligation.cash_funded_vnd,
                     entry_type="BUY_SETTLEMENT",
                     idempotency_key=f"settlement:{obligation.settlement_id}:cash",
+                    occurred_at=settled_at,
                     reference_id=obligation.settlement_id,
                 )
             ) if obligation.cash_funded_vnd else None
@@ -1253,6 +1161,7 @@ class LedgerPostingService:
                     quantity=-obligation.quantity,
                     entry_type="BUY_PENDING_SETTLEMENT",
                     idempotency_key=f"settlement:{obligation.settlement_id}:pending",
+                    occurred_at=settled_at,
                     reference_id=obligation.settlement_id,
                 )
             )
@@ -1263,12 +1172,11 @@ class LedgerPostingService:
                     quantity=obligation.quantity,
                     entry_type="BUY_AVAILABLE_SETTLEMENT",
                     idempotency_key=f"settlement:{obligation.settlement_id}:available",
+                    occurred_at=settled_at,
                     reference_id=obligation.settlement_id,
                 )
             )
         else:
-            timezone = ZoneInfo("Asia/Ho_Chi_Minh")
-            settlement_date = settled_at.astimezone(timezone).date()
             position = self._locked_position(obligation.account_id, obligation.symbol)
             if (
                 position is None
@@ -1278,30 +1186,7 @@ class LedgerPostingService:
                     "Sell settlement is missing its pending delivery quantity."
                 )
             position.pending_delivery_quantity -= obligation.quantity
-            advance_principal = 0
-            advance_fee = 0
-            for advance in advances:
-                credit_date = advance.credited_at.astimezone(timezone).date()
-                if credit_date > settlement_date:
-                    raise ConfigError("Cash advance credit date is after settlement.")
-                days_used = max(1, (settlement_date - credit_date).days)
-                advance.days_used = days_used
-                advance.fee_vnd = policy.advance_fee_vnd(advance.amount_vnd, days_used)
-                advance_principal += advance.amount_vnd
-                advance_fee += advance.fee_vnd
-                advance.status = "SETTLED"
-                advance.settled_at = settled_at
-            cash_delta = obligation.net_value_vnd - advance_principal - advance_fee
-            if (
-                cash_delta < 0
-                and balance.balance_vnd
-                - balance.reserved_vnd
-                - balance.order_reserved_vnd
-                < -cash_delta
-            ):
-                raise ConfigError(
-                    "Available cash cannot cover the cash-advance fee at settlement."
-                )
+            cash_delta = obligation.net_value_vnd
             balance.balance_vnd += cash_delta
             self._cash_ledger.append(
                 CashEntryCommand(
@@ -1309,6 +1194,7 @@ class LedgerPostingService:
                     amount_vnd=cash_delta,
                     entry_type="SELL_SETTLEMENT",
                     idempotency_key=f"settlement:{obligation.settlement_id}:cash",
+                    occurred_at=settled_at,
                     reference_id=obligation.settlement_id,
                 )
             )
@@ -1316,8 +1202,6 @@ class LedgerPostingService:
             self._line(lines, "CASH", max(cash_delta, 0), max(-cash_delta, 0))
             self._line(lines, "TRADING_FEE_PAYABLE", obligation.fee_vnd, 0)
             self._line(lines, "TRANSFER_TAX_PAYABLE", obligation.tax_vnd, 0)
-            self._line(lines, "CASH_ADVANCE_LIABILITY", advance_principal, 0)
-            self._line(lines, "CASH_ADVANCE_FEE_EXPENSE", advance_fee, 0)
             lines.append(("TRADE_RECEIVABLE", 0, obligation.gross_value_vnd))
 
         self._append_journal(
@@ -1325,33 +1209,13 @@ class LedgerPostingService:
             reference_type="SETTLEMENT",
             reference_id=obligation.settlement_id,
             idempotency_key=f"settlement:{obligation.settlement_id}",
+            at=settled_at,
             profile_id=obligation.profile_id,
             policy_version=obligation.policy_version,
             lines=tuple(lines),
         )
         obligation.status = "SETTLED"
         obligation.settled_at = settled_at
-        for advance in advances:
-            self._session.add(
-                CashAdvanceAudit(
-                    advance_id=advance.advance_id,
-                    event_type="RECOVERED",
-                    details={
-                        "amount_vnd": advance.amount_vnd,
-                        "fee_vnd": advance.fee_vnd,
-                        "days_used": advance.days_used,
-                        "settlement_id": str(obligation.settlement_id),
-                    },
-                    idempotency_key=f"cash-advance:{advance.advance_id}:recovered",
-                    occurred_at=settled_at,
-                )
-            )
-        self._record_margin_risk_assessment(
-            account_id=obligation.account_id,
-            reference_type="SETTLEMENT",
-            reference_id=obligation.settlement_id,
-            policy=policy,
-        )
 
     def _validate_settlement_consistency(self, obligation: SettlementObligation) -> None:
         if obligation.status != "SETTLED" or obligation.settled_at is None:
@@ -1410,99 +1274,14 @@ class LedgerPostingService:
             if persisted_keys != set(required_entries):
                 raise ConfigError("Settlement securities-ledger entries are incomplete.")
 
-    def _record_margin_risk_assessment(
-        self,
-        *,
-        account_id: UUID,
-        reference_type: str,
-        reference_id: UUID,
-        policy: SimulationPolicy,
-    ) -> None:
-        account = self._session.get(SimulationAccount, account_id)
-        if account is None or account.account_type != "MARGIN":
-            return
-        balance = self._locked_balance(account_id)
-        assessment = RiskMonitor.assess_margin(
-            cash_vnd=balance.balance_vnd,
-            debt_vnd=(
-                balance.margin_debt_vnd
-                + balance.reserved_margin_vnd
-                + balance.order_reserved_margin_vnd
-            ),
-            positions=self._marked_positions(account_id, policy),
-            policy=policy,
-        )
-        assessed_at = self._clock()
-        if assessed_at.tzinfo is None or assessed_at.utcoffset() is None:
-            raise ConfigError("Risk assessment timestamp must include a timezone.")
-        self._session.add(
-            RiskAssessment(
-                account_id=account_id,
-                reference_type=reference_type,
-                reference_id=reference_id,
-                eligible_collateral_vnd=assessment.eligible_collateral_vnd,
-                debt_vnd=assessment.debt_vnd,
-                margin_ratio=assessment.ratio,
-                status=assessment.status.value,
-                assessed_at=assessed_at,
-                profile_id=policy.profile_id,
-                policy_version=policy.policy_version,
-            )
-        )
+    def _snapshot_after_posting(self, account_id: UUID, event_key: str, *, at: datetime) -> None:
+        """Keep the posting atomic. A missing market mark defers its NAV snapshot."""
         self._session.flush()
-
-    def _policy_for_account(
-        self, account: SimulationAccount, as_of: date
-    ) -> SimulationPolicy:
-        simulation_session = self._session.get(
-            SimulationSession, account.simulation_session_id
-        )
-        if simulation_session is None:
-            raise ConfigError(f"Account {account.account_id} has no simulation session.")
-        return self._policies.get_policy(
-            simulation_session.profile_id or "DEFAULT",
-            as_of=as_of,
-        )
-
-    def _reserve_purchase_funding(
-        self,
-        *,
-        account: SimulationAccount,
-        balance: CashBalance,
-        symbol: str,
-        total_due: int,
-        policy: SimulationPolicy,
-    ) -> tuple[int, int]:
-        available_cash = (
-            balance.balance_vnd - balance.reserved_vnd - balance.order_reserved_vnd
-        )
-        cash_funded = min(total_due, available_cash)
-        margin_funded = total_due - cash_funded
-        if margin_funded:
-            if account.account_type != "MARGIN" or symbol not in policy.margin_eligible_symbols:
-                raise ConfigError("Insufficient cash; this security/account is not margin eligible.")
-            collateral = MarginManager.eligible_collateral(
-                cash_vnd=balance.balance_vnd,
-                positions=self._marked_positions(account.account_id, policy),
-                policy=policy,
-            )
-            maximum_debt = MarginManager.maximum_debt_vnd(collateral, policy)
-            if (
-                balance.margin_debt_vnd
-                + balance.reserved_margin_vnd
-                + balance.order_reserved_margin_vnd
-                + margin_funded
-                > maximum_debt
-            ):
-                raise ConfigError("Purchase exceeds configured collateral-backed margin capacity.")
-        balance.reserved_vnd += cash_funded
-        balance.reserved_margin_vnd += margin_funded
-        return cash_funded, margin_funded
-
-    def _marked_positions(
-        self, account_id: UUID, policy: SimulationPolicy
-    ) -> tuple[tuple[str, int, int], ...]:
-        return PortfolioValuator(self._session).marked_positions(account_id, policy)
+        try:
+            PortfolioSnapshotManager(self._session).create(account_id, idempotency_key=event_key, as_of=at)
+        except ConfigError:
+            # The manager rolls back its savepoint, leaving the posting intact.
+            return
 
     def _locked_balance(self, account_id: UUID) -> CashBalance:
         balance = self._session.scalar(
@@ -1562,6 +1341,7 @@ class LedgerPostingService:
         lines: Sequence[tuple[str, int, int]],
         reversal_of: UUID | None = None,
         reversal_reason: str | None = None,
+        at: datetime | None = None,
     ) -> UUID:
         debit_total = sum((Decimal(debit) for _, debit, _ in lines), Decimal(0))
         credit_total = sum((Decimal(credit) for _, _, credit in lines), Decimal(0))
@@ -1579,6 +1359,7 @@ class LedgerPostingService:
             policy_version=policy_version,
             reversal_of=reversal_of,
             reversal_reason=reversal_reason,
+            created_at=at or self._clock(),
         )
         self._session.add(journal)
         self._session.flush()

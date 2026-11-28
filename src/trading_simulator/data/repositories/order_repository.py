@@ -5,7 +5,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from trading_simulator.data.database.models import EventOutbox, Execution, Order, OrderEvent
+from trading_simulator.data.database.models import EventOutbox, Execution, Order, OrderEvent, OrderViewState
 
 
 class OrderRepository:
@@ -27,8 +27,13 @@ class OrderRepository:
         status: str | None = None,
         start_at: datetime | None = None,
         end_at: datetime | None = None,
+        hidden: bool | None = None,
     ) -> list[Order]:
-        """Paginated indexed lookup: O(log n + k), where k is the returned page size."""
+        """Paginated indexed lookup: O(log n + k), where k is the returned page size.
+
+        ``hidden``: None = all orders, False = exclude orders hidden from the view,
+        True = only hidden orders. Requires migration 0030 when not None.
+        """
         statement = select(Order)
         if source is not None:
             statement = statement.join(
@@ -49,6 +54,11 @@ class OrderRepository:
             conditions.append(Order.created_at >= start_at)
         if end_at is not None:
             conditions.append(Order.created_at < end_at)
+        if hidden is not None:
+            hidden_ids = select(OrderViewState.order_id).where(
+                OrderViewState.account_id == account_id, OrderViewState.hidden_at.is_not(None),
+            )
+            conditions.append(Order.order_id.in_(hidden_ids) if hidden else Order.order_id.not_in(hidden_ids))
         statement = (
             statement.where(*conditions)
             .order_by(Order.created_at.desc(), Order.order_id)
@@ -56,6 +66,14 @@ class OrderRepository:
             .limit(limit)
         )
         return list(self._session.scalars(statement).unique())
+
+    def hidden_order_ids(self, account_id: UUID, order_ids: Sequence[UUID]) -> set[UUID]:
+        if not order_ids:
+            return set()
+        return set(self._session.scalars(select(OrderViewState.order_id).where(
+            OrderViewState.account_id == account_id, OrderViewState.order_id.in_(list(order_ids)),
+            OrderViewState.hidden_at.is_not(None),
+        )))
 
     def list_account_executions(
         self,

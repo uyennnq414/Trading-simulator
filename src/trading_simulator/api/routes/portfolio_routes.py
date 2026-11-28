@@ -7,6 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from trading_simulator.finance.calculations.average_cost import cost_basis_vnd
+from trading_simulator.data.repositories.portfolio_repository import PortfolioRepository
 from trading_simulator.config.settings import ConfigError, Settings, get_settings
 from trading_simulator.core.finance.buying_power import BuyingPowerManager
 from trading_simulator.core.finance.cash_manager import CashManager
@@ -35,7 +37,7 @@ async def current_summary(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, object]:
-    account, simulation, _ = _require_scope(session, session_id, account_id, settings)
+    account, simulation, policy = _require_scope(session, session_id, account_id, settings)
     stream = getattr(request.app.state, "ssi_stream", None)
     if settings.market_data_source.upper() == "SSI" and stream is not None:
         await stream.set_active_symbols(
@@ -100,10 +102,11 @@ async def current_summary(
         for position in positions_page
     ]
     try:
+        historical = getattr(request.app.state, "historical_adapter", None)
         valuation = portfolio.value(
             session_id,
             account_id,
-            as_of=datetime.now(UTC),
+            as_of=historical.now() if historical is not None else datetime.now(UTC),
             database_session=session,
         )
         valuation_payload = {
@@ -133,6 +136,10 @@ async def current_summary(
                     {
                         "mark_price_vnd": marked.mark_price_vnd,
                         "market_value_vnd": marked.market_value_vnd,
+                        "unrealized_pnl_vnd": marked.market_value_vnd - cost_basis_vnd(
+                            marked.settled_quantity + marked.unsettled_quantity, marked.average_cost,
+                            rounding_mode=policy.rounding_mode,
+                        ),
                         "quote_observed_at": marked.quote_observed_at,
                         "data_status": "AVAILABLE",
                         "reason": None,
@@ -165,6 +172,7 @@ def buying_power_and_reservations(
     account_id: UUID,
     session: DatabaseSession,
     settings: RuntimeSettings,
+    symbol: str | None = Query(default=None, min_length=1, max_length=16),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, object]:
@@ -181,6 +189,14 @@ def buying_power_and_reservations(
     except (ConfigError, OperationalError, ValueError):
         session.rollback()
         buying_power = _unavailable("BUYING_POWER_INPUTS_UNAVAILABLE")
+
+    selected = symbol.strip().upper() if symbol is not None else None
+    sellable = None
+    if selected:
+        position = PortfolioRepository(session).get_position(account_id, selected)
+        sellable = position.quantity - position.reserved_quantity if position is not None else 0
+        if sellable < 0:
+            sellable = None
 
     rows = PortfolioService(session).active_reservations(
         session_id,
@@ -215,6 +231,8 @@ def buying_power_and_reservations(
         "data_status": "AVAILABLE",
         "reason": None,
         "buying_power": buying_power,
+        "selected_symbol": selected,
+        "available_securities_quantity": sellable,
         "reservations": reservations,
         "reservation_count": len(reservations),
         "next_offset": offset + len(page) if has_more else None,

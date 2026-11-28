@@ -51,28 +51,38 @@ class MarketState:
     def session(self, exchange: str) -> SessionStatus | None:
         return self._sessions.get(exchange.upper())
 
+    def invalidate_live_status(self) -> None:
+        """Require new SSI session and security evidence after a connection boundary."""
+        self._sessions.clear()
+        self._security_status.clear()
+        self._price_bands.clear()
+
     def update_security_status(self, symbol: str, status: str) -> None:
         self._security_status[symbol.upper()] = status
 
     def security_status(self, symbol: str) -> str | None:
         return self._security_status.get(symbol.upper())
 
-    def update_confirmed_price_band(self, symbol: str, band: ConfirmedPriceBand) -> None:
+    def update_confirmed_price_band(
+        self, symbol: str, band: ConfirmedPriceBand, *, replace_same_time: bool = False,
+        allow_partial: bool = False,
+    ) -> None:
         """Accept only confirmed data from the source's verified adapter."""
         if band.observed_at.utcoffset() is None or not band.confirmation_reference.strip():
             raise ValueError("Price-band evidence requires a timestamp and confirmation.")
         if type(band.reference_price) is not int or band.reference_price <= 0:
             raise ValueError("Price-band reference must be a positive integer in VND.")
-        if band.floor is not None or band.ceiling is not None:
-            if (
-                type(band.floor) is not int
-                or type(band.ceiling) is not int
-                or not 0 < band.floor <= band.reference_price <= band.ceiling
-            ):
-                raise ValueError("Confirmed price band requires a valid floor and ceiling.")
+        if not allow_partial and (band.floor is None) != (band.ceiling is None):
+            raise ValueError("Confirmed price band requires both floor and ceiling.")
+        if (
+            (band.floor is not None and (type(band.floor) is not int or not 0 < band.floor <= band.reference_price))
+            or (band.ceiling is not None and (type(band.ceiling) is not int or band.ceiling < band.reference_price))
+        ):
+            raise ValueError("Confirmed price band requires a valid floor and ceiling.")
         key = symbol.upper()
         current = self._price_bands.get(key)
-        if current is None or band.observed_at > current.observed_at:
+        if (current is None or band.observed_at > current.observed_at
+                or replace_same_time and band.observed_at == current.observed_at):
             self._price_bands[key] = band
 
     def confirmed_price_band(self, symbol: str) -> ConfirmedPriceBand | None:

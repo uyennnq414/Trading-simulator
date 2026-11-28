@@ -15,6 +15,7 @@ class SSIEventMapping:
     timestamp_raw: str | None
     event: MarketEvent | None = None
     display_data: dict[str, object] | None = None
+    validated_book_payload: dict[str, Any] | None = None
 
 
 def map_market_event(raw: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +32,8 @@ def map_ssi_sdk_message(message: object) -> SSIEventMapping:
         "QuoteMessage": ("QUOTE", "PRICE_UNIT_DEPTH_SEQUENCE_UNCONFIRMED"),
         "IndexTickMessage": ("INDEX_TICK", "SDK_INDEX_TICK_VALUE_MAPPING_UNCONFIRMED"),
         "MarketFlagMessage": ("MARKET_FLAG", "SSI_MARKET_FLAG_SEMANTICS_UNCONFIRMED"),
+        "MarketStatusMessage": ("MARKET_STATUS", "SSI_SESSION_STATUS_MAPPING_UNCONFIRMED"),
+        "MarketDataMessage": ("MARKET_MASTER", "SSI_SECURITY_STATUS_AND_PRICE_BAND_UNCONFIRMED"),
     }
     kind, reason = reasons.get(name, ("UNKNOWN", "UNSUPPORTED_SSI_SDK_MESSAGE"))
     return _blocked(kind, reason, timestamp)

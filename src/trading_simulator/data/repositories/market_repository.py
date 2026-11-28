@@ -6,13 +6,15 @@ from decimal import Decimal
 from hashlib import sha256
 from zoneinfo import ZoneInfo
 
-from redis.asyncio import Redis
 from sqlalchemy import func, inspect, literal, select, tuple_, union
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased
 
 from trading_simulator.config.constants import MarketDataSource
-from trading_simulator.data.database.models import MarketDisplayCache, MarketIndexSnapshot, MarketQuote, MarketSnapshotAudit, Security
+from trading_simulator.data.database.models import (
+    MarketDisplayCache, MarketEventReceipt, MarketIndexSnapshot, MarketQuote,
+    MarketSnapshotAudit, Security,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,77 +49,10 @@ class SecurityCatalogRecord:
     exchange: str
     security_type: str
     is_active: bool
-    sector_code: str | None = None
-    sector_name: str | None = None
 
 
 class MarketDataUnavailable(ValueError):
     """Raised when the requested market-data field is absent from the active schema."""
-
-
-class MarketCache:
-    """Source-namespaced Redis cache with exact-key invalidation."""
-
-    def __init__(
-        self,
-        redis: Redis,
-        *,
-        source: MarketDataSource | str,
-        ttl_seconds: int = 30,
-    ) -> None:
-        if ttl_seconds <= 0:
-            raise ValueError("Cache TTL must be positive")
-        try:
-            self._source = MarketDataSource(source.upper()).value
-        except ValueError as exc:
-            raise ValueError(f"Unsupported market data source: {source!r}.") from exc
-        self._redis = redis
-        self._ttl_seconds = ttl_seconds
-
-    async def get_security(self, symbol: str) -> dict[str, object] | None:
-        return await self._get(f"source:{self._source}:security:{symbol.upper()}")
-
-    async def set_security(self, symbol: str, value: dict[str, object]) -> None:
-        await self._set(f"source:{self._source}:security:{symbol.upper()}", value)
-
-    async def invalidate_security(self, symbol: str) -> None:
-        await self._invalidate(f"source:{self._source}:security:{symbol.upper()}")
-
-    async def get_quote(self, symbol: str) -> dict[str, object] | None:
-        return await self._get(f"source:{self._source}:market:quote:{symbol.upper()}")
-
-    async def set_quote(self, symbol: str, value: dict[str, object]) -> None:
-        await self._set(f"source:{self._source}:market:quote:{symbol.upper()}", value)
-
-    async def invalidate_quote(self, symbol: str) -> None:
-        await self._invalidate(f"source:{self._source}:market:quote:{symbol.upper()}")
-
-    async def get_config(self, config_key: str) -> dict[str, object] | None:
-        return await self._get(f"source:{self._source}:config:{config_key}")
-
-    async def set_config(self, config_key: str, value: dict[str, object]) -> None:
-        await self._set(f"source:{self._source}:config:{config_key}", value)
-
-    async def invalidate_config(self, config_key: str) -> None:
-        await self._invalidate(f"source:{self._source}:config:{config_key}")
-
-    async def _get(self, key: str) -> dict[str, object] | None:
-        """One exact-key Redis read: O(1) average."""
-        cached = await self._redis.get(key)
-        if cached is None:
-            return None
-        value = json.loads(cached)
-        if not isinstance(value, dict):
-            raise TypeError(f"Cached value for {key} must be a JSON object")
-        return value
-
-    async def _set(self, key: str, value: dict[str, object]) -> None:
-        """One exact-key Redis write with TTL: O(1) average."""
-        await self._redis.set(key, json.dumps(value, separators=(",", ":")), ex=self._ttl_seconds)
-
-    async def _invalidate(self, key: str) -> None:
-        """One exact-key invalidation without a keyspace scan: O(1) average."""
-        await self._redis.delete(key)
 
 
 class PersistentMarketDisplayCache:
@@ -149,6 +84,9 @@ class PersistentMarketDisplayCache:
             return (dict(row.payload), row.updated_at) if row else None
         key = self.request_key(kind, entity, params)
         manifest = self._session.get(MarketDisplayCache, ("SSI", "RESPONSE", key, "", ""))
+        if manifest is None and kind == "SECURITY_CATALOG" and "sector_code" not in params:
+            legacy_key = self.request_key(kind, entity, {**params, "sector_code": None})
+            manifest = self._session.get(MarketDisplayCache, ("SSI", "RESPONSE", legacy_key, "", ""))
         if manifest is None:
             return self._read_available_range(kind, entity, params)
         refs = manifest.payload.get("refs", [])
@@ -224,7 +162,7 @@ class PersistentMarketDisplayCache:
             elif kind == "INDEX_LIST":
                 code = row.get("index")
             else:
-                raw_time = str(row.get("trading_date") or row.get("tradingDate") or "")
+                raw_time = str(row.get("timestamp_raw") or row.get("trading_date") or row.get("tradingDate") or "")
                 try:
                     trading_day = date.fromisoformat(raw_time.split(" ")[0].split("T")[0].replace("/", "-"))
                 except ValueError:
@@ -291,7 +229,7 @@ class PersistentMarketDisplayCache:
             MarketDisplayCache.source == "SSI", MarketDisplayCache.data_kind == "RESPONSE",
         ).order_by(MarketDisplayCache.updated_at.desc()).limit(limit)))
 
-    def latest_security_summaries(self, *, symbols: list[str] | None, limit: int, offset: int, exchange: str | None = None, sector_code: str | None = None) -> list[dict]:
+    def latest_security_summaries(self, *, symbols: list[str] | None, limit: int, offset: int, exchange: str | None = None) -> list[dict]:
         """One SQL latest-per-symbol query over display-only summary rows, O(P) result RAM."""
         index_codes = select(MarketDisplayCache.entity).where(MarketDisplayCache.source == "SSI", MarketDisplayCache.data_kind == "INDEX_LIST")
         statement = select(
@@ -306,12 +244,10 @@ class PersistentMarketDisplayCache:
         page = select(ranked.c.symbol, ranked.c.payload, ranked.c.received_at, catalog.payload).outerjoin(catalog, (catalog.source == "SSI") & (catalog.data_kind == "SECURITY_CATALOG") & (catalog.entity == ranked.c.symbol)).where(ranked.c.rank == 1)
         if exchange:
             page = page.where(catalog.payload["exchange"].as_string() == exchange)
-        if sector_code:
-            page = page.where(catalog.payload["sector_code"].as_string() == sector_code)
         rows = self._session.execute(page.order_by(ranked.c.symbol).limit(min(limit, 500)).offset(offset))
         return [{"symbol": symbol, "payload": payload, "received_at": received, "catalog": metadata or {}} for symbol, payload, received, metadata in rows]
 
-    def display_symbol_page(self, *, observed_symbols: list[str], symbols: list[str] | None, exchange: str | None, sector_code: str | None, limit: int, offset: int) -> list[tuple[str, dict]]:
+    def display_symbol_page(self, *, observed_symbols: list[str], symbols: list[str] | None, exchange: str | None, limit: int, offset: int) -> list[tuple[str, dict]]:
         """One SQL union owns pagination across display sources; O(P) application RAM.
 
         DISTINCT/index scans run in SQLite, never loading historical payloads into
@@ -321,7 +257,7 @@ class PersistentMarketDisplayCache:
         selections = [
             select(MarketDisplayCache.entity.label("symbol")).where(MarketDisplayCache.source == "SSI", MarketDisplayCache.data_kind == "SECURITIES_SUMMARY", MarketDisplayCache.entity.not_in(indexes)),
             select(MarketQuote.symbol.label("symbol")).where(MarketQuote.source == "SSI"),
-            select(MarketSnapshotAudit.symbol.label("symbol")).where(MarketSnapshotAudit.source == "SSI", MarketSnapshotAudit.status == "OBSERVATION_ONLY", MarketSnapshotAudit.raw_payload["event_type"].as_string().in_(("TRADE", "QUOTE"))),
+            select(MarketSnapshotAudit.symbol.label("symbol")).where(MarketSnapshotAudit.source == "SSI", MarketSnapshotAudit.status == "OBSERVATION_ONLY", MarketSnapshotAudit.raw_payload["event_type"].as_string().in_(("TRADE", "QUOTE", "MARKET_MASTER"))),
         ]
         # Stream status exposes a bounded observation buffer, not the full market.
         selections.extend(select(literal(value).label("symbol")) for value in sorted(set(observed_symbols)))
@@ -332,14 +268,39 @@ class PersistentMarketDisplayCache:
             query = query.where(candidates.c.symbol.in_(symbols))
         if exchange:
             query = query.where(catalog.payload["exchange"].as_string() == exchange)
-        if sector_code:
-            query = query.where(catalog.payload["sector_code"].as_string() == sector_code)
         return [(symbol, metadata or {}) for symbol, metadata in self._session.execute(query.order_by(candidates.c.symbol).limit(min(limit, 500)).offset(offset))]
 
 
 class MarketRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    def latest_verified_ssi_marks(self, symbols: Sequence[str], *, as_of: datetime) -> dict[str, tuple[int, datetime]]:
+        """One bounded lookup per requested set. Keep trades distinct from quote snapshots."""
+        if not symbols or not inspect(self._session.connection()).has_table(MarketEventReceipt.__tablename__):
+            return {}
+        receipt = aliased(MarketEventReceipt)
+        latest = select(receipt.receipt_id).where(
+            receipt.source == "SSI",
+            receipt.event_type == "TRADE",
+            receipt.scope_key == Security.symbol,
+            receipt.status == "PROCESSED",
+            receipt.observed_at <= as_of,
+            func.json_type(receipt.payload, "$.valid_until") == "text",
+        ).order_by(receipt.observed_at.desc(), receipt.receipt_id.desc()).limit(1).correlate(Security)
+        marks = {}
+        for symbol, raw_price, at in self._session.execute(
+            select(Security.symbol, MarketEventReceipt.payload["price"].as_string(), MarketEventReceipt.observed_at)
+            .join(MarketEventReceipt, MarketEventReceipt.receipt_id == latest.scalar_subquery())
+            .where(Security.symbol.in_(symbols))
+        ):
+            try:
+                price = Decimal(raw_price)
+            except (ArithmeticError, TypeError, ValueError):
+                continue
+            if price.is_finite() and price > 0 and price == price.to_integral_value():
+                marks[symbol] = (int(price), at.replace(tzinfo=UTC) if at.utcoffset() is None else at.astimezone(UTC))
+        return marks
 
     def get_security(self, symbol: str) -> Security | None:
         """Primary-key lookup: O(log n) in the database, O(1) if identity-mapped."""
@@ -370,7 +331,6 @@ class MarketRepository:
         symbols: Sequence[str] | None = None,
         as_of: datetime | None = None,
         exchange: str | None = None,
-        sector_code: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[MarketQuoteRecord]:
@@ -393,15 +353,9 @@ class MarketRepository:
         if normalized_symbols is not None:
             ranked_query = ranked_query.where(MarketQuote.symbol.in_(normalized_symbols))
 
-        if exchange is not None or sector_code is not None:
+        if exchange is not None:
             ranked_query = ranked_query.join(Security, Security.symbol == MarketQuote.symbol)
-            if exchange is not None:
-                ranked_query = ranked_query.where(Security.exchange == exchange.upper())
-            if sector_code is not None:
-                columns = self._security_column_names()
-                if "sector_code" not in columns:
-                    raise MarketDataUnavailable("SECURITY_SECTOR_METADATA_NOT_AVAILABLE")
-                ranked_query = ranked_query.where(Security.sector_code == sector_code.upper())
+            ranked_query = ranked_query.where(Security.exchange == exchange.upper())
 
         latest = ranked_query.subquery()
         statement = (
@@ -464,74 +418,30 @@ class MarketRepository:
         self,
         *,
         exchange: str | None = None,
-        sector_code: str | None = None,
         query: str | None = None,
         limit: int = 100,
         offset: int = 0,
-    ) -> tuple[list[SecurityCatalogRecord], bool]:
-        """Fetch a bounded security page; return whether sector metadata exists in this DB."""
-        columns = self._security_column_names()
-        sector_available = {"sector_code", "sector_name"}.issubset(columns)
-        if sector_code is not None and not sector_available:
-            raise MarketDataUnavailable("SECURITY_SECTOR_METADATA_NOT_AVAILABLE")
-
-        selected = [
-            Security.symbol,
-            Security.name,
-            Security.exchange,
-            Security.security_type,
-            Security.is_active,
-        ]
-        if sector_available:
-            selected.extend((Security.sector_code, Security.sector_name))
-        statement = select(*selected)
+    ) -> list[SecurityCatalogRecord]:
+        """Read a bounded security page without loading historical taxonomy fields."""
+        statement = select(
+            Security.symbol, Security.name, Security.exchange, Security.security_type, Security.is_active,
+        )
         if exchange:
             statement = statement.where(Security.exchange == exchange.upper())
-        if sector_code:
-            statement = statement.where(Security.sector_code == sector_code.upper())
         if query:
-            statement = statement.where(Security.symbol.like(f"{query.strip().upper()}%"))
-        statement = statement.order_by(Security.symbol).offset(offset).limit(limit)
+            statement = statement.where(Security.symbol.startswith(query.strip().upper(), autoescape=True))
+        rows = self._session.execute(statement.order_by(Security.symbol).limit(limit).offset(offset))
+        return [SecurityCatalogRecord(*row) for row in rows]
 
-        records = []
-        for row in self._session.execute(statement).all():
-            values = tuple(row)
-            sector = values[5:7] if sector_available else (None, None)
-            records.append(SecurityCatalogRecord(*values[:5], *sector))
-        return records, sector_available
-
-    def get_security_catalog_record(
-        self, symbol: str
-    ) -> tuple[SecurityCatalogRecord | None, bool]:
-        """Read one exact security-master key without loading deferred sector fields."""
-        columns = self._security_column_names()
-        sector_available = {"sector_code", "sector_name"}.issubset(columns)
-        selected = [
-            Security.symbol,
-            Security.name,
-            Security.exchange,
-            Security.security_type,
-            Security.is_active,
-        ]
-        if sector_available:
-            selected.extend((Security.sector_code, Security.sector_name))
+    def get_security_catalog_record(self, symbol: str) -> SecurityCatalogRecord | None:
         row = self._session.execute(
-            select(*selected).where(Security.symbol == symbol.strip().upper()).limit(1)
+            select(Security.symbol, Security.name, Security.exchange, Security.security_type, Security.is_active)
+            .where(Security.symbol == symbol.strip().upper())
         ).one_or_none()
-        if row is None:
-            return None, sector_available
-        values = tuple(row)
-        sector = values[5:7] if sector_available else (None, None)
-        return SecurityCatalogRecord(*values[:5], *sector), sector_available
+        return SecurityCatalogRecord(*row) if row is not None else None
 
     def add_quotes(self, quotes: Sequence[MarketQuote]) -> None:
         self._session.add_all(quotes)
-
-    def _security_column_names(self) -> set[str]:
-        return {
-            str(column["name"])
-            for column in inspect(self._session.get_bind()).get_columns("securities")
-        }
 
     @staticmethod
     def _quote_columns():

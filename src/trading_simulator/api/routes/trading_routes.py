@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Annotated
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -8,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from trading_simulator.config.constants import OrderSide, OrderStatus, OrderType
+from trading_simulator.config.constants import MarketDataSource, OrderSide, OrderStatus, OrderType
 from trading_simulator.config.settings import ConfigError, Settings, get_settings
 from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
 from trading_simulator.core.finance.cash_reservation import (
@@ -24,8 +25,13 @@ from trading_simulator.core.trading.oms import (
 from trading_simulator.core.trading.order_validator import OrderValidationError, OrderValidator
 from trading_simulator.core.trading.trading_terminal import TradingTerminal
 from trading_simulator.data.database.connection import get_db, run_idempotent_transaction
+from trading_simulator.data.ingestion.historical_data_loader import HISTORICAL_QUOTE_UNIT_BASIS
 from trading_simulator.data.database.models import (
+    NotificationState,
+    OrderViewState,
+    Execution as ExecutionRecord,
     EventOutbox,
+    IdempotencyRecord,
     Order,
     OrderEvent,
     SettlementObligation,
@@ -72,9 +78,12 @@ async def list_order_history(
     period_end: datetime | None = None,
     limit: int = Query(default=50, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    view: str = Query(default="all", pattern="^(all|active|hidden)$"),
 ) -> dict[str, object]:
+    """``view``: all (lịch sử đầy đủ), active (ẩn các lệnh đã ẩn), hidden (chỉ lệnh đã ẩn)."""
     policy = _read_source_scope(session, session_id, account_id, settings.market_data_source)
     await _sync_ssi_subscriptions(request, session, policy.market_data_source)
+    view_ready = bool(getattr(request.app.state, "view_state_ready", False))
     start_at = _optional_utc(period_start, "period_start")
     end_at = _optional_utc(period_end, "period_end")
     if start_at is not None and end_at is not None and end_at <= start_at:
@@ -88,17 +97,22 @@ async def list_order_history(
         end_at=end_at,
         limit=limit + 1,
         offset=offset,
+        hidden=None if view == "all" or not view_ready else view == "hidden",
     )
     has_more = len(rows) > limit
     page = rows[:limit]
+    hidden_ids = OrderRepository(session).hidden_order_ids(account_id, [row.order_id for row in page]) if view_ready else set()
     return {
         "session_id": str(session_id),
         "account_id": str(account_id),
         "source": policy.market_data_source,
         "data_status": "AVAILABLE",
         "reason": None,
+        "view": view,
+        "view_state_status": "AVAILABLE" if view_ready else "SCHEMA_UPGRADE_REQUIRED",
         "items": [
             {
+                "hidden": row.order_id in hidden_ids,
                 "order_id": str(row.order_id),
                 "account_id": str(row.account_id),
                 "symbol": row.symbol,
@@ -192,27 +206,35 @@ async def place_order(
             status_code=503,
             detail={"status": "BLOCKED", "reason": "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED"},
         )
-    if get_settings().market_data_source.upper() == "SSI":
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "status": "BLOCKED",
-                "reason": "SSI_VISIBLE_DEPTH_OBSERVED_SESSION_SECURITY_STATUS_AND_UPDATE_SEMANTICS_REQUIRED",
-            },
-        )
     runtime = http_request.app.state.shared_runtime
+    if not get_settings().simulation_mode:
+        raise HTTPException(status_code=503, detail="SIMULATION_MODE_REQUIRED")
     source = get_settings().market_data_source
     source_runtime = runtime.for_source(source)
-    accepted_at = datetime.now(UTC)
+    historical = runtime.historical if source_runtime.source == MarketDataSource.SQLITE_HISTORICAL else None
+    accepted_at = historical.now() if historical is not None else datetime.now(UTC)
     order_id = uuid4()
     source_holder = {"source": source_runtime.source.value}
+    rejection_key = "order-rejection:" + sha256(request.idempotency_key.encode()).hexdigest()
+    request_payload = request.model_dump(mode="json")
+    validated_scope = False
+    scope_id: UUID | None = None
 
     def create_in_transaction(tx: Session) -> tuple[ManagedOrder, str]:
+        nonlocal validated_scope, scope_id
+        prior = tx.get(IdempotencyRecord, rejection_key)
+        if prior is not None:
+            payload = prior.response_payload or {}
+            if prior.operation != "ORDER_REJECTED" or payload.get("request") != request_payload or payload.get("source") != source:
+                raise HTTPException(status_code=409, detail="Idempotency key conflicts with an existing request.")
+            raise HTTPException(status_code=payload["http_status"], detail=payload["detail"])
         existing = tx.scalar(
             select(Order).where(Order.idempotency_key == request.idempotency_key)
         )
         if existing is not None:
             existing_source = _source_for_order(tx, existing.order_id)
+            if existing_source != source:
+                raise HTTPException(status_code=409, detail="Idempotency key conflicts with the selected source.")
             source_holder["source"] = existing_source
             create_event = _event_by_idempotency_key(tx, request.idempotency_key)
             if not _same_request(existing, request, create_event):
@@ -221,18 +243,20 @@ async def place_order(
                     detail="Idempotency key conflicts with an existing order.",
                 )
             managed_existing = _managed_from_record(existing)
-            runtime.for_source(existing_source).oms.restore_order(managed_existing)
             return managed_existing, existing_source
 
         account, security = _resolve_account_security(
             tx, request.account_id, request.symbol
         )
+        scope_id = account.simulation_session_id
         policy = _policy_for_account(tx, account, accepted_at)
         if policy.market_data_source.upper() != source_runtime.source.value:
             raise ConfigError(
                 "Configured runtime source does not match the account's effective policy."
             )
         source_holder["source"] = source_runtime.source.value
+        validated_scope = True
+        _require_execution_admission(runtime, tx, source, security.symbol, accepted_at, scope_id)
         terminal = _terminal(tx, source_runtime)
         terminal.validate_order(
             request,
@@ -242,6 +266,7 @@ async def place_order(
             security_status=source_runtime.market_state.security_status(security.symbol),
             at=accepted_at,
         )
+        _restore_priority_sequence(tx, terminal, scope_id, security.symbol)
         tx.add(
             Order(
                 order_id=order_id,
@@ -255,6 +280,7 @@ async def place_order(
                 status=OrderStatus.PENDING.value,
                 idempotency_key=request.idempotency_key,
                 priority_timestamp=accepted_at,
+                created_at=accepted_at,
                 sequence_number=0,
             )
         )
@@ -279,7 +305,29 @@ async def place_order(
             at=accepted_at,
             order_id=order_id,
         )
-        _persist_order(tx, managed, source_runtime.oms, source)
+        _persist_order(
+            tx, managed, source_runtime.oms, source,
+            accepted_metadata={
+                "accepted_at": accepted_at.isoformat(),
+                "source": source_runtime.source.value,
+                **(
+                    {
+                        "quote_unit_status": HISTORICAL_QUOTE_UNIT_BASIS,
+                        "rule_policy_basis": runtime.historical_rule_basis,
+                        "simulation_security_basis": (
+                            "SIMULATED_ELIGIBILITY_UNCONFIRMED"
+                            if source_runtime.market_state.security_status(security.symbol) is None
+                            else "OBSERVED_SECURITY_STATUS"
+                        ),
+                    }
+                    if historical is not None
+                    else {}
+                ),
+                "slippage_reference": runtime.slippage_reference(
+                    source_runtime.source, security.symbol, request.side, accepted_at, simulation_session_id=scope_id,
+                ),
+            },
+        )
         return managed, source
 
     try:
@@ -290,15 +338,35 @@ async def place_order(
                 source_holder["source"]
             ).oms.discard_order(order_id),
         )
-    except ReservationRejected as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ReservationRejected, OrderValidationError) as exc:
+        status = 409 if isinstance(exc, ReservationRejected) else 422
+        detail = str(exc)
+        if validated_scope:
+            def record_rejection(tx: Session) -> None:
+                if tx.scalar(select(Order.order_id).where(Order.idempotency_key == request.idempotency_key)) is not None:
+                    raise HTTPException(status_code=409, detail="Idempotency key conflicts with an existing order.")
+                prior = tx.get(IdempotencyRecord, rejection_key)
+                if prior is not None:
+                    payload = prior.response_payload or {}
+                    if payload.get("request") != request_payload or payload.get("source") != source:
+                        raise HTTPException(status_code=409, detail="Idempotency key conflicts with an existing request.")
+                    raise HTTPException(status_code=payload["http_status"], detail=payload["detail"])
+                tx.add(IdempotencyRecord(
+                    idempotency_key=rejection_key, operation="ORDER_REJECTED",
+                    resource_id=request.account_id, created_at=accepted_at,
+                    response_payload={"source": source, "request": request_payload, "http_status": status, "detail": detail},
+                ))
+            run_idempotent_transaction(session, record_rejection)
+        raise HTTPException(status_code=status, detail=detail) from exc
     except ConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except OrderValidationError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except IdempotencyConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await runtime.dispatch_after_commit(committed_source, managed.symbol)
+    if scope_id is not None:
+        result = await runtime.dispatch_after_commit(committed_source, managed.symbol, simulation_session_id=scope_id)
+        if result == "DISPATCHED":
+            session.expire_all()
+            managed = _managed_from_record(session.get(Order, managed.order_id))
     return _order_payload(managed)
 
 
@@ -314,25 +382,24 @@ async def amend_order(
             status_code=503,
             detail={"status": "BLOCKED", "reason": "READ_ONLY_STARTUP_ORDER_AMEND_DISABLED"},
         )
-    if get_settings().market_data_source.upper() == "SSI":
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "status": "BLOCKED",
-                "reason": "SSI_VISIBLE_DEPTH_OBSERVED_SESSION_SECURITY_STATUS_AND_UPDATE_SEMANTICS_REQUIRED",
-            },
-        )
     runtime = http_request.app.state.shared_runtime
-    changed_at = datetime.now(UTC)
+    if not get_settings().simulation_mode:
+        raise HTTPException(status_code=503, detail="SIMULATION_MODE_REQUIRED")
+    changed_at = runtime.historical.now() if runtime.historical is not None else datetime.now(UTC)
     source_holder: dict[str, str] = {}
+    scope_id: UUID | None = None
 
     def amend_in_transaction(tx: Session) -> tuple[ManagedOrder, str]:
+        nonlocal scope_id
         record = tx.get(Order, order_id)
         if record is None:
             raise HTTPException(status_code=404, detail="Order not found.")
         source = _source_for_order(tx, order_id)
+        if source != get_settings().market_data_source.upper():
+            raise HTTPException(status_code=409, detail={"status": "BLOCKED", "reason": "SOURCE_MISMATCH"})
         source_holder["source"] = source
         source_runtime = runtime.for_source(source)
+        source_runtime.oms.discard_order(order_id)
         source_runtime.oms.restore_order(_managed_from_record(record))
         previous_event = _event_by_idempotency_key(tx, request.idempotency_key)
         if previous_event is not None:
@@ -351,6 +418,8 @@ async def amend_order(
             return _managed_from_record(record), source
 
         account, security = _resolve_account_security(tx, record.account_id, record.symbol)
+        scope_id = account.simulation_session_id
+        _require_execution_admission(runtime, tx, source, record.symbol, changed_at, scope_id)
         terminal = _terminal(tx, source_runtime)
         terminal.validate_amend_order(
             order_id,
@@ -362,6 +431,8 @@ async def amend_order(
             security_status=source_runtime.market_state.security_status(security.symbol),
             at=changed_at,
         )
+        if not request.retain_priority:
+            _restore_priority_sequence(tx, terminal, scope_id, security.symbol)
         policy = _policy_for_account(tx, account, changed_at)
         if policy.market_data_source.upper() != source_runtime.source.value:
             raise ConfigError(
@@ -392,21 +463,31 @@ async def amend_order(
         _persist_order(tx, updated, source_runtime.oms, source)
         return updated, source
 
+    symbol = _order_symbol(session, order_id)
     try:
-        updated, source = run_idempotent_transaction(
-            session,
-            amend_in_transaction,
-            rollback_projection=lambda: runtime.for_source(
-                source_holder.get("source", get_settings().market_data_source)
-            ).oms.discard_order(order_id),
-        )
+        # Serialize with matching of the same symbol (dispatch holds this lock), so an
+        # amendment never interleaves with an in-flight match of the old order state.
+        async with runtime.for_source(get_settings().market_data_source).symbol_lock(symbol):
+            updated, source = run_idempotent_transaction(
+                session,
+                amend_in_transaction,
+                rollback_projection=lambda: runtime.for_source(
+                    source_holder.get("source", get_settings().market_data_source)
+                ).oms.discard_order(order_id),
+            )
+        if not request.retain_priority:
+            runtime.forget_order_queue(order_id)  # new price/time priority: re-estimate the queue
     except ReservationRejected as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (OrderValidationError, OrderStateError, IdempotencyConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await runtime.dispatch_after_commit(source, updated.symbol)
+    if scope_id is not None:
+        result = await runtime.dispatch_after_commit(source, updated.symbol, simulation_session_id=scope_id)
+        if result == "DISPATCHED":
+            session.expire_all()
+            updated = _managed_from_record(session.get(Order, order_id))
     await _sync_ssi_subscriptions(http_request, session, source)
     return _order_payload(updated)
 
@@ -421,8 +502,11 @@ async def cancel_order(
     session_id: UUID = Query(...),
     account_id: UUID = Query(...),
 ) -> dict[str, object]:
+    if getattr(http_request.app.state, "read_only_startup", False):
+        raise HTTPException(status_code=503, detail={"status": "BLOCKED", "reason": "READ_ONLY_STARTUP"})
     runtime = http_request.app.state.shared_runtime
-    canceled_at = datetime.now(UTC)
+    historical = getattr(http_request.app.state, "historical_adapter", None)
+    canceled_at = historical.now() if historical is not None else datetime.now(UTC)
     source_holder: dict[str, str] = {}
     hydrated_projection = [False]
 
@@ -447,6 +531,7 @@ async def cancel_order(
             )
         source_holder["source"] = source
         source_runtime = runtime.for_source(source)
+        source_runtime.oms.discard_order(order_id)
         source_runtime.oms.restore_order(_managed_from_record(record))
         hydrated_projection[0] = True
         previous_event = _event_by_idempotency_key(tx, request.idempotency_key)
@@ -457,25 +542,8 @@ async def cancel_order(
                     detail="Idempotency key conflicts with another operation.",
                 )
             return _managed_from_record(record), source
-        terminal = _terminal(tx, source_runtime)
-        terminal.validate_cancel_order(
-            order_id,
-            exchange=security.exchange,
-            security_type=security.security_type,
-            security_is_active=security.is_active and account.is_active,
-            security_status=source_runtime.market_state.security_status(security.symbol),
-            at=canceled_at,
-        )
+        updated = source_runtime.oms.cancel_order(order_id, idempotency_key=request.idempotency_key, at=canceled_at)
         CashReservationService(tx).release_order(order_id)
-        updated = terminal.cancel_order(
-            order_id,
-            idempotency_key=request.idempotency_key,
-            exchange=security.exchange,
-            security_type=security.security_type,
-            security_is_active=security.is_active and account.is_active,
-            security_status=source_runtime.market_state.security_status(security.symbol),
-            at=canceled_at,
-        )
         _persist_order(tx, updated, source_runtime.oms, source)
         return updated, source
 
@@ -483,24 +551,332 @@ async def cancel_order(
         if hydrated_projection[0]:
             runtime.for_source(source_holder["source"]).oms.discard_order(order_id)
 
+    symbol = _order_symbol(session, order_id)
     try:
-        updated, source = run_idempotent_transaction(
-            session,
-            cancel_in_transaction,
-            rollback_projection=rollback_projection,
-        )
+        # Atomic with matching: the matcher holds the same symbol lock while it reads
+        # open orders and records executions, and record_match re-checks the persisted
+        # order state under BEGIN IMMEDIATE. After a committed cancel the order is no
+        # longer open, so neither quote- nor trade-based matching can fill it.
+        async with runtime.for_source(settings.market_data_source).symbol_lock(symbol):
+            updated, source = run_idempotent_transaction(
+                session,
+                cancel_in_transaction,
+                rollback_projection=rollback_projection,
+            )
+        runtime.forget_order_queue(order_id)
     except ConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (OrderValidationError, OrderStateError, IdempotencyConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await runtime.dispatch_after_commit(source, updated.symbol)
+    await runtime.dispatch_after_commit(source, updated.symbol, simulation_session_id=session_id)
     await _sync_ssi_subscriptions(http_request, session, source)
     return _order_payload(updated)
 
 
+def _order_symbol(session: Session, order_id: UUID) -> str:
+    """Read the order's symbol for lock selection, leaving the session clean."""
+    symbol = session.scalar(select(Order.symbol).where(Order.order_id == order_id))
+    session.rollback()
+    if symbol is None:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    return symbol
+
+
+_HIDEABLE_STATES = {"FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}
+
+
+class OrderViewRequest(BaseModel):
+    hidden: bool = True
+
+
+def _require_view_state(http_request: Request) -> None:
+    if not getattr(http_request.app.state, "view_state_ready", False):
+        raise HTTPException(
+            status_code=409,
+            detail={"status": "BLOCKED", "reason": "SCHEMA_UPGRADE_REQUIRED_0030"},
+        )
+
+
+def _runtime_now(http_request: Request) -> datetime:
+    historical = getattr(http_request.app.state, "historical_adapter", None)
+    return historical.now() if historical is not None else datetime.now(UTC)
+
+
+@router.post("/orders/{order_id}/view")
+def set_order_view(
+    order_id: UUID,
+    request: OrderViewRequest,
+    session: DatabaseSession,
+    http_request: Request,
+    settings: RuntimeSettings,
+    session_id: UUID = Query(...),
+    account_id: UUID = Query(...),
+) -> dict[str, object]:
+    """Hide/unhide a finished order in the order book. Never deletes business data."""
+    _require_view_state(http_request)
+    at = _runtime_now(http_request)
+    _read_source_scope(session, session_id, account_id, settings.market_data_source)
+    session.rollback()
+
+    def apply(tx: Session) -> dict[str, object]:
+        record = tx.get(Order, order_id)
+        if record is None or record.account_id != account_id:
+            raise HTTPException(status_code=404, detail="Order not found.")
+        if request.hidden and record.status not in _HIDEABLE_STATES:
+            raise HTTPException(status_code=409, detail={"status": "BLOCKED", "reason": "ORDER_STILL_OPEN"})
+        state = tx.get(OrderViewState, order_id)
+        if state is None:
+            state = OrderViewState(order_id=order_id, account_id=account_id)
+            tx.add(state)
+        state.hidden_at = at if request.hidden else None
+        state.updated_at = at
+        return {"order_id": str(order_id), "hidden": request.hidden, "symbol": record.symbol,
+                "side": record.side, "status": record.status, "at": at}
+
+    return run_idempotent_transaction(session, apply)
+
+
+_NOTIFICATION_WINDOW = 200
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=value.tzinfo or UTC).astimezone(UTC).isoformat()
+
+
+def _order_notifications(session: Session, account_id: UUID, source: str, view_ready: bool) -> list[dict]:
+    """Derive notifications from committed rows only (newest first, bounded window).
+
+    Keys are stable row identities, so refresh, reconnect or retry never duplicates a
+    notification and every recorded execution (quote- or trade-based) appears once.
+    Times are the stored business times: simulated clock for historical sessions.
+    """
+    in_source = select(EventOutbox.aggregate_id).where(
+        EventOutbox.aggregate_type == "ORDER",
+        EventOutbox.event_type.like(f"MATCHING_PENDING:{source}:%"),
+    )
+    rows = session.execute(
+        select(OrderEvent, Order)
+        .join(Order, Order.order_id == OrderEvent.order_id)
+        .where(Order.account_id == account_id, Order.order_id.in_(in_source))
+        .order_by(OrderEvent.occurred_at.desc())
+        .limit(_NOTIFICATION_WINDOW)
+    ).all()
+    execution_ids = [
+        UUID(event.payload["execution_id"]) for event, _ in rows
+        if event.event_type == "EXECUTION_RECORDED" and event.payload.get("execution_id")
+    ]
+    prices = dict(session.execute(
+        select(ExecutionRecord.execution_id, ExecutionRecord.price).where(ExecutionRecord.execution_id.in_(execution_ids))
+    ).all()) if execution_ids else {}
+    filled_upto: dict[UUID, int] = {}
+    order_ids = list({order.order_id for _, order in rows})
+    if order_ids:
+        # Cumulative fills per execution event (chronological) to tell partial from full fills.
+        history = session.execute(
+            select(OrderEvent.order_id, OrderEvent.event_id, OrderEvent.payload)
+            .where(OrderEvent.order_id.in_(order_ids), OrderEvent.event_type == "EXECUTION_RECORDED")
+            .order_by(OrderEvent.occurred_at.asc())
+        ).all()
+        totals: dict[UUID, int] = {}
+        for order_id, event_id, payload in history:
+            totals[order_id] = totals.get(order_id, 0) + int((payload or {}).get("quantity") or 0)
+            filled_upto[event_id] = totals[order_id]
+    items: list[dict] = []
+    for event, order in rows:
+        base = {"order_id": str(order.order_id), "symbol": order.symbol, "side": order.side,
+                "at": _iso(event.occurred_at), "quantity": order.quantity, "price": order.limit_price,
+                "remaining": order.quantity - order.executed_quantity, "reason": None}
+        payload = event.payload or {}
+        if event.event_type == "ACCEPTED":
+            kind, title = "ORDER_PLACED", "Đặt lệnh thành công"
+            base.update(price=int(payload["limit_price"]) if str(payload.get("limit_price") or "").isdigit() else order.limit_price,
+                        quantity=payload.get("quantity", order.quantity))
+        elif event.event_type == "AMENDED":
+            kind, title = "ORDER_AMENDED", "Sửa lệnh thành công"
+            base.update(price=int(payload["limit_price"]) if str(payload.get("limit_price") or "").isdigit() else order.limit_price,
+                        quantity=payload.get("quantity", order.quantity))
+        elif event.event_type == "CANCELED":
+            auto = payload.get("reason") == "SESSION_ARCHIVED"
+            kind = "ORDER_AUTO_CANCELED" if auto else "ORDER_CANCELED"
+            title = "Tự hủy khi đóng phiên" if auto else "Hủy lệnh thành công"
+            base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
+                        reason="Phiên giao dịch kết thúc hoặc phiên mô phỏng được thay thế." if auto else None)
+        elif event.event_type == "EXECUTION_RECORDED":
+            cumulative = filled_upto.get(event.event_id, 0)
+            full = cumulative >= order.quantity
+            kind = "ORDER_FILLED" if full else "ORDER_PARTIALLY_FILLED"
+            title = "Khớp toàn bộ" if full else "Khớp một phần"
+            execution_id = UUID(payload["execution_id"]) if payload.get("execution_id") else None
+            base.update(quantity=payload.get("quantity"), price=prices.get(execution_id),
+                        remaining=max(0, order.quantity - cumulative))
+        else:
+            continue
+        items.append({"key": f"evt:{event.event_id}", "kind": kind, "title": title, "status": order.status, **base})
+    rejected = session.execute(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.operation == "ORDER_REJECTED", IdempotencyRecord.resource_id == account_id,
+            IdempotencyRecord.response_payload["source"].as_string() == source,
+        ).order_by(IdempotencyRecord.created_at.desc()).limit(50)
+    ).scalars().all()
+    for record in rejected:
+        payload = record.response_payload or {}
+        body = payload.get("request") or {}
+        detail = payload.get("detail")
+        items.append({
+            "key": f"rej:{record.idempotency_key}", "kind": "ORDER_REJECTED", "title": "Lệnh bị từ chối",
+            "order_id": None, "symbol": body.get("symbol"), "side": body.get("side"), "price": body.get("limit_price"),
+            "quantity": body.get("quantity"), "remaining": 0, "status": "REJECTED", "at": _iso(record.created_at),
+            "reason": detail if isinstance(detail, str) else (detail or {}).get("reason") if isinstance(detail, dict) else None,
+        })
+    settled = session.execute(
+        select(SettlementObligation, ExecutionRecord.price)
+        .join(ExecutionRecord, ExecutionRecord.execution_id == SettlementObligation.execution_id)
+        .where(SettlementObligation.account_id == account_id, SettlementObligation.status == "SETTLED",
+               SettlementObligation.settled_at.is_not(None))
+        .order_by(SettlementObligation.settled_at.desc()).limit(50)
+    ).all()
+    for obligation, price in settled:
+        items.append({
+            "key": f"set:{obligation.settlement_id}", "kind": "SETTLED_T2", "title": "Hoàn tất thanh toán T+2",
+            "order_id": None, "symbol": obligation.symbol, "side": obligation.side, "price": price,
+            "quantity": obligation.quantity, "remaining": 0, "status": "SETTLED", "at": _iso(obligation.settled_at),
+            "reason": None,
+        })
+    if view_ready:
+        hidden = session.execute(
+            select(OrderViewState, Order).join(Order, Order.order_id == OrderViewState.order_id)
+            .where(OrderViewState.account_id == account_id, OrderViewState.hidden_at.is_not(None),
+                   Order.order_id.in_(in_source))
+            .order_by(OrderViewState.hidden_at.desc()).limit(50)
+        ).all()
+        for state, order in hidden:
+            items.append({
+                "key": f"hide:{order.order_id}:{_iso(state.hidden_at)}", "kind": "ORDER_HIDDEN", "title": "Đã ẩn lệnh",
+                "order_id": str(order.order_id), "symbol": order.symbol, "side": order.side, "price": order.limit_price,
+                "quantity": order.quantity, "remaining": order.quantity - order.executed_quantity, "status": order.status,
+                "at": _iso(state.hidden_at), "reason": None,
+            })
+    items.sort(key=lambda item: item.get("at") or "", reverse=True)
+    return items[:_NOTIFICATION_WINDOW]
+
+
+@router.get("/sessions/{session_id}/accounts/{account_id}/notifications")
+def list_notifications(
+    session_id: UUID,
+    account_id: UUID,
+    session: DatabaseSession,
+    settings: RuntimeSettings,
+    http_request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, object]:
+    """Order notifications isolated by account, its session and the configured source."""
+    policy = _read_source_scope(session, session_id, account_id, settings.market_data_source)
+    source = policy.market_data_source.upper()
+    view_ready = bool(getattr(http_request.app.state, "view_state_ready", False))
+    items = _order_notifications(session, account_id, source, view_ready)
+    states = {}
+    if view_ready and items:
+        states = {
+            row.notification_key: row for row in session.scalars(select(NotificationState).where(
+                NotificationState.account_id == account_id, NotificationState.source == source,
+                NotificationState.notification_key.in_([item["key"] for item in items]),
+            ))
+        }
+    visible = []
+    for item in items:
+        state = states.get(item["key"])
+        if state is not None and state.dismissed_at is not None:
+            continue
+        visible.append({**item, "read": state is not None and state.read_at is not None})
+    return {
+        "session_id": str(session_id), "account_id": str(account_id), "source": source,
+        "state_status": "AVAILABLE" if view_ready else "SCHEMA_UPGRADE_REQUIRED",
+        "unread_count": sum(1 for item in visible if not item["read"]),
+        "items": visible[:limit],
+    }
+
+
+class NotificationStateRequest(BaseModel):
+    action: str = Field(pattern="^(read|dismiss|read_all)$")
+    keys: list[str] = Field(default_factory=list, max_length=200)
+
+
+@router.post("/sessions/{session_id}/accounts/{account_id}/notifications/state")
+def update_notification_state(
+    session_id: UUID,
+    account_id: UUID,
+    request: NotificationStateRequest,
+    session: DatabaseSession,
+    settings: RuntimeSettings,
+    http_request: Request,
+) -> dict[str, object]:
+    """Mark read / dismiss notifications. Only display state changes; no business data."""
+    _require_view_state(http_request)
+    policy = _read_source_scope(session, session_id, account_id, settings.market_data_source)
+    source = policy.market_data_source.upper()
+    keys = request.keys
+    if request.action == "read_all":
+        keys = [item["key"] for item in _order_notifications(session, account_id, source, True)]
+    session.rollback()
+    at = _runtime_now(http_request)
+
+    def apply(tx: Session) -> int:
+        existing = {
+            row.notification_key: row for row in tx.scalars(select(NotificationState).where(
+                NotificationState.account_id == account_id, NotificationState.source == source,
+                NotificationState.notification_key.in_(keys),
+            ))
+        } if keys else {}
+        for key in keys:
+            state = existing.get(key)
+            if state is None:
+                state = NotificationState(account_id=account_id, source=source, notification_key=key[:160])
+                tx.add(state)
+            if request.action == "dismiss":
+                state.dismissed_at = state.dismissed_at or at
+            state.read_at = state.read_at or at
+        return len(keys)
+
+    changed = run_idempotent_transaction(session, apply)
+    return {"changed": changed, "action": request.action}
+
+
+def _require_execution_admission(runtime, session, source: str, symbol: str, at: datetime, scope_id: UUID) -> None:
+    blocker = None
+    if source == MarketDataSource.SSI:
+        blocker = runtime.ssi_order_blocker(
+            session, symbol, now=at, simulation_session_id=scope_id,
+        )
+    elif source == MarketDataSource.SQLITE_HISTORICAL:
+        blocker = runtime.historical_order_blocker(
+            session, symbol, now=at, simulation_session_id=scope_id,
+        )
+    if blocker:
+        raise HTTPException(status_code=503, detail={"status": "BLOCKED", "reason": blocker})
+
+
+def _restore_priority_sequence(
+    session: Session, terminal: TradingTerminal, simulation_session_id: UUID, symbol: str,
+) -> None:
+    """Preserve time-priority ties after restart using the existing symbol/sequence index."""
+    last_sequence = session.scalar(
+        select(Order.sequence_number)
+        .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+        .where(Order.symbol == symbol, SimulationAccount.simulation_session_id == simulation_session_id)
+        .order_by(Order.sequence_number.desc())
+        .limit(1)
+    )
+    if last_sequence is not None:
+        terminal.ensure_sequence_at_least(last_sequence)
+
+
 def _terminal(session: Session, runtime) -> TradingTerminal:
     validator = OrderValidator(
-        ExchangeRuleEngine(session), market_state=runtime.market_state, source=runtime.source,
+        ExchangeRuleEngine(session, historical_demo=runtime.source == MarketDataSource.SQLITE_HISTORICAL),
+        market_state=runtime.market_state, source=runtime.source,
+        allow_historical_unconfirmed=runtime.source == MarketDataSource.SQLITE_HISTORICAL,
     )
     return TradingTerminal(
         oms=runtime.oms,
@@ -564,6 +940,8 @@ def _persist_order(
     managed: ManagedOrder,
     oms: OrderManagementSystem,
     source: str,
+    *,
+    accepted_metadata: dict | None = None,
 ) -> None:
     record = session.get(Order, managed.order_id)
     if record is None:
@@ -608,13 +986,17 @@ def _persist_order(
                     payload={
                         **event.details,
                         "idempotency_key": event.idempotency_key,
+                        **(accepted_metadata or {} if event.event_type == "ACCEPTED" else {}),
                     },
                 )
             )
     if managed.status in {OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED}:
         enqueue_matching_order(session, record, source)
     else:
-        finish_matching_order(session, record.order_id, source, record.symbol)
+        finish_matching_order(
+            session, record.order_id, source, record.symbol,
+            at=events[-1].occurred_at if events else None,
+        )
 
 
 def _source_for_order(session: Session, order_id: UUID) -> str:
@@ -627,7 +1009,7 @@ def _source_for_order(session: Session, order_id: UUID) -> str:
     ).all()
     for event_type in rows:
         parts = event_type.split(":", 2)
-        if len(parts) == 3 and parts[1] in {"SSI", "FAKE"}:
+        if len(parts) == 3 and parts[1] in {source.value for source in MarketDataSource}:
             return parts[1]
     raise ConfigError("Order has no durable market-data source identity; operation is blocked.")
 

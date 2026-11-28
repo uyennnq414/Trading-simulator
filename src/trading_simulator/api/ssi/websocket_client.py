@@ -3,44 +3,23 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
 from trading_simulator.api.ssi.exceptions import SSIAuthenticationError
+from trading_simulator.config.constants import MarketDataSource
 from trading_simulator.config.settings import Settings
+from trading_simulator.data.normalization.market_event_mapper import map_ssi_sdk_message
 from trading_simulator.services.ssi_credential_service import SSICredentials
 
-_INDEX_CODES = ("VNINDEX", "VN30", "HNXINDEX", "UPCOMINDEX")
 _EVENT_QUEUE_SIZE = 512
 _MAX_OBSERVED_KEYS = 100
 _QUOTE_MAX_RECEIPT_AGE_SECONDS = 5.0
-_INDEX_RAW_FIELDS = frozenset(
-    {
-        "s",
-        "b",
-        "ss",
-        "t",
-        "p",
-        "q",
-        "v",
-        "c",
-        "cr",
-        "adv",
-        "dec",
-        "nc",
-        "ce",
-        "fl",
-        "tmv",
-        "tmq",
-        "tvp",
-        "tqp",
-        "tq",
-        "tv",
-    }
-)
+
 
 
 class SSIWebSocketClient:
@@ -150,7 +129,9 @@ class SSIWebSocketClient:
     async def set_viewed_symbol(self, symbol: str) -> None:
         """Keep the currently viewed symbol subscribed without accumulating old views."""
         normalized = symbol.strip().upper()
-        if not normalized or len(normalized) > 16:
+        if not normalized or len(normalized) > 16 or (
+            self._runtime is not None and normalized not in self._runtime.ssi_symbols(datetime.now(UTC))
+        ):
             return
         async with self._subscription_lock:
             self._viewed_symbol = normalized
@@ -163,6 +144,8 @@ class SSIWebSocketClient:
             for symbol in symbols
             if isinstance(symbol, str) and symbol.strip() and len(symbol.strip()) <= 16
         }
+        if self._runtime is not None:
+            normalized.intersection_update(self._runtime.ssi_symbols(datetime.now(UTC)))
         async with self._subscription_lock:
             self._base_symbols = normalized
             await self._reconcile_symbol_subscriptions_locked()
@@ -218,6 +201,8 @@ class SSIWebSocketClient:
         desired = set(self._base_symbols)
         if self._viewed_symbol:
             desired.add(self._viewed_symbol)
+        if self._runtime is not None:
+            desired.intersection_update(self._runtime.ssi_symbols(datetime.now(UTC)))
         obsolete = sorted(self._subscribed_symbols - desired)
         missing = sorted(desired - self._subscribed_symbols)
         try:
@@ -259,14 +244,39 @@ class SSIWebSocketClient:
     async def aclose(self) -> None:
         """The shared SDK context is owned and closed by this client's lifespan task."""
 
+    @asynccontextmanager
+    async def market_data_auth(self):
+        """One SDK auth context for REST and Market Data WebSocket, without OTP."""
+        from ssi_sdk import AsyncAuth, Config
+
+        config = Config(
+            api_url=self._settings.ssi_base_url,
+            streaming_url=_sdk_streaming_url(self._settings.ssi_ws_url),
+            api_key=self._credentials.api_key,
+            api_secret=self._credentials.api_secret,
+            auto_reconnect=True,
+            log_level="CRITICAL",
+        )
+        async with AsyncAuth(config) as auth:
+            try:
+                await auth.authenticate()
+            except Exception:
+                self._auth_ready.set()
+                raise SSIAuthenticationError("SSI_MARKET_DATA_AUTHENTICATION_FAILED") from None
+            self._auth = auth
+            self._auth_ready.set()
+            try:
+                yield auth
+            finally:
+                self._auth = None
+
     async def _run(self) -> None:
         try:
             try:
-                from ssi_sdk import AsyncAuth, AsyncStream, Config
+                from ssi_sdk import AsyncStream
                 from ssi_sdk.models.streaming import (
                     ForeignRoomMessage,
                     HeartbeatMessage,
-                    IndexTickMessage,
                     MarketFlagMessage,
                     MarketDataMessage,
                     MarketStatusMessage,
@@ -278,34 +288,15 @@ class SSIWebSocketClient:
                 self._auth_ready.set()
                 return
 
-            config = Config(
-                api_url=self._settings.ssi_base_url,
-                streaming_url=_sdk_streaming_url(self._settings.ssi_ws_url),
-                api_key=self._credentials.api_key,
-                api_secret=self._credentials.api_secret,
-                auto_reconnect=True,
-                log_level="ERROR",
-            )
             self._message_types = (
                 TradeMessage,
                 QuoteMessage,
-                IndexTickMessage,
                 MarketFlagMessage,
                 MarketDataMessage,
                 MarketStatusMessage,
             )
             self._ignored_message_types = (ForeignRoomMessage, HeartbeatMessage)
-            async with AsyncAuth(config) as auth:
-                try:
-                    # SSI documents authenticate() without OTP for Market Data.
-                    await auth.authenticate()
-                except Exception:
-                    self._set_status("UNAVAILABLE", "SSI_MARKET_DATA_AUTHENTICATION_FAILED")
-                    self._auth_ready.set()
-                    return
-                self._auth = auth
-                self._auth_ready.set()
-
+            async with self.market_data_auth() as auth:
                 async with AsyncStream(auth) as stream:
                     self._streaming = stream.streaming
                     self._streaming.on_connection = self._on_connection
@@ -322,6 +313,8 @@ class SSIWebSocketClient:
                     await self._streaming.wait()
         except asyncio.CancelledError:
             raise
+        except SSIAuthenticationError:
+            self._set_status("UNAVAILABLE", "SSI_MARKET_DATA_AUTHENTICATION_FAILED")
         except Exception:
             if self._status not in {"BLOCKED", "UNAVAILABLE"}:
                 self._set_status("UNAVAILABLE", "SSI_STREAM_CONNECTION_FAILED")
@@ -346,6 +339,8 @@ class SSIWebSocketClient:
             symbols = set(self._base_symbols)
             if self._viewed_symbol:
                 symbols.add(self._viewed_symbol)
+            if self._runtime is not None:
+                symbols.intersection_update(self._runtime.ssi_symbols(datetime.now(UTC)))
             ordered_symbols = sorted(symbols)
             for start in range(0, len(ordered_symbols), _EVENT_QUEUE_SIZE):
                 batch = ordered_symbols[start : start + _EVENT_QUEUE_SIZE]
@@ -358,11 +353,6 @@ class SSIWebSocketClient:
                 if any(isinstance(outcome, Exception) for outcome in outcomes):
                     self._last_event_reason = "SSI_SYMBOL_CHANNEL_SUBSCRIPTION_PARTIAL"
             self._subscribed_symbols = symbols
-            try:
-                await self._streaming.subscribe_index_ticks(list(_INDEX_CODES))
-                self._index_subscriptions = _INDEX_CODES
-            except Exception:
-                self._last_event_reason = "SSI_INDEX_SUBSCRIPTION_UNAVAILABLE"
             try:
                 await self._streaming.subscribe_market_flag()
             except Exception:
@@ -459,6 +449,7 @@ class SSIWebSocketClient:
             try:
                 if generation == self._connection_generation and self._status == "CONNECTED":
                     self._record_observation(message, received_monotonic, received_at_utc, generation)
+                    await self._dispatch_normalized(message, received_monotonic, received_at_utc, generation)
             except Exception:
                 self._invalidate_quote_receipts()
                 self._events_blocked += 1
@@ -487,6 +478,38 @@ class SSIWebSocketClient:
             key = (str(event["event_type"]), str(event.get("symbol") or event.get("board") or ""))
             if self._pending_display.get(key) is event:
                 self._pending_display.pop(key, None)
+
+    async def _dispatch_normalized(
+        self, message: object, received: float, received_at: datetime, generation: int,
+    ) -> None:
+        mapping = map_ssi_sdk_message(message)
+        runtime = self._runtime
+        if runtime is None or generation != self._connection_generation or self._status != "CONNECTED":
+            return
+        if mapping.validated_book_payload is not None and not runtime.read_only:
+            deadline = received + _QUOTE_MAX_RECEIPT_AGE_SECONDS
+            result = None
+            for scope_id in runtime.active_liquidity_sessions(MarketDataSource.SSI, received_at):
+                if monotonic() >= deadline:
+                    break
+                with runtime._session_factory() as session:
+                    result = await runtime.ssi_snapshot_pipeline(
+                        session, simulation_session_id=scope_id,
+                        max_age=timedelta(seconds=_QUOTE_MAX_RECEIPT_AGE_SECONDS),
+                        receipt_expires_at=deadline,
+                        received_at=received_at, timestamp_raw=mapping.timestamp_raw,
+                    ).ingest(mapping.validated_book_payload)
+            if result is not None:
+                self._last_event_status = result.status.value
+                self._last_event_reason = result.reason
+            return
+        if mapping.event is not None:
+            result = await runtime.events.dispatch(mapping.event)
+            self._events_sent_to_pipeline += 1
+            self._last_event_status = result.status
+            self._last_event_reason = result.reason
+        else:
+            self._last_event_reason = mapping.reason
 
     def _record_observation(
         self, message: object, received_monotonic: float,
@@ -544,12 +567,14 @@ class SSIWebSocketClient:
         """O(1) receipt invalidation, O(S) clearing S source readiness entries."""
         self._connection_generation += 1
         if self._runtime is not None:
-            self._runtime.for_source("SSI").liquidity_ready.clear()
+            self._runtime.reset_ssi_live_evidence()
 
     def _set_status(self, status: str, reason: str | None = None) -> None:
         if status != "CONNECTED" and self._status == "CONNECTED":
             self._invalidate_quote_receipts()
         self._status = status
+        if self._runtime is not None:
+            self._runtime.ssi_connected = status == "CONNECTED"
         self._reason = reason
         self._updated_at = datetime.now(UTC)
 
@@ -590,28 +615,9 @@ def _observation_payload(message: object) -> dict[str, object] | None:
             "quantity_unit": "SHARES",
             "ordering_basis": "INTERNAL_RECEIPT_ORDER",
             "fields": {
-                "bids": _display_levels(bid_prices, bid_quantities),
-                "asks": _display_levels(ask_prices, ask_quantities),
+                "bids": sorted(_display_levels(bid_prices, bid_quantities), key=lambda level: Decimal(level["price"]), reverse=True),
+                "asks": sorted(_display_levels(ask_prices, ask_quantities), key=lambda level: Decimal(level["price"])),
             },
-        }
-    elif message_type == "IndexTickMessage":
-        raw = getattr(message, "raw", None)
-        raw_fields = (
-            {
-                key: _safe_text(value)
-                for key, value in raw.items()
-                if key in _INDEX_RAW_FIELDS
-            }
-            if isinstance(raw, dict)
-            else {}
-        )
-        payload = {
-            "event_type": "INDEX_TICK",
-            "symbol": _safe_text(symbol),
-            "timestamp_raw": _safe_text(timestamp),
-            "index_value": None,
-            "reason": "SDK_INDEX_TICK_VALUE_MAPPING_UNCONFIRMED",
-            "raw_fields": raw_fields,
         }
     elif message_type == "MarketDataMessage":
         payload = {
@@ -648,7 +654,6 @@ def _observation_payload(message: object) -> dict[str, object] | None:
             "data_status": "OBSERVED",
             "freshness_status": "UNKNOWN",
             "matching_eligible": False,
-            "conditional_orders_eligible": False,
         }
     )
     return payload

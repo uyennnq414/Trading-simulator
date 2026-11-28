@@ -7,26 +7,34 @@ NEEDS_CALENDAR. Exit 2 means partial coverage/conflicting existing configuration
 independent successful imports remain committed. Exit 1 means the seed could not run.
 """
 
+import argparse
 import csv
 import io
 import json
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from trading_simulator.config.settings import ConfigError, PROJECT_ROOT, get_settings
 from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
-from trading_simulator.data.database.models import SystemConfig
-from trading_simulator.finance.policies.trading_calendar import CalendarService, SettlementCalendarManager
+from trading_simulator.data.database.models import Security, SystemConfig
+from trading_simulator.data.ingestion.historical_data_loader import (
+    BUSINESS_ZONE, DEMO_DAYS, HistoricalDataLoader,
+)
+from trading_simulator.finance.policies.trading_calendar import (
+    CalendarService, ExchangeTradingCalendarManager, SettlementCalendarManager,
+)
 
 
 _DAY = timedelta(days=1)
 _SEED_FOLDER = PROJECT_ROOT / "data_sample" / "exchange_rules"
 _MANIFEST = "business_seed_2026.json"
+_HISTORICAL_RULES = "hose_historical_demo_2026_11.json"
 _CSV_FIELDS = (
     "calendar_type", "exchange", "version", "effective_from", "effective_to",
     "coverage_from", "coverage_to", "date", "status", "closing_time",
@@ -215,9 +223,105 @@ def _seed_calendar(engine, spec: dict, *, operational_from: date) -> dict:
     return report
 
 
+def _seed_historical_demo(engine, manifest: dict) -> dict:
+    """Import the bounded VN30 demo and preserve pre-existing security records/calendars."""
+    loader = HistoricalDataLoader()
+    candidates = {}
+    conflicts = set()
+    available_days = set()
+    for day, partition in loader.legacy_files():
+        if day not in DEMO_DAYS:
+            continue
+        symbols, _ = loader.demo_membership(day)
+        if not symbols:
+            continue
+        available_days.add(day)
+        cutoff = datetime.combine(day, time(15), BUSINESS_ZONE)
+        for row in loader.day_rows("static", day, identities=symbols, as_of=cutoff):
+            symbol = row["symbol"]
+            name = row.get("stock_name")
+            if row.get("stock_type") not in ("ST", "EQUITY"):
+                if row.get("stock_type"):
+                    conflicts.add(symbol)
+                continue
+            if isinstance(name, str) and name.strip():
+                candidates[symbol] = {
+                    "symbol": symbol, "name": name.strip()[:256], "exchange": "HOSE",
+                    "security_type": "EQUITY", "is_active": True,
+                    "source_reference": f"SIMULATED_VN30_COHORT:{partition.name}:static:{row['id']}",
+                }
+    if not candidates:
+        raise ValueError("No dated HOSE VN30 simulation equities were found.")
+    for symbol in conflicts:
+        candidates.pop(symbol, None)
+
+    with engine.begin() as connection:
+        with Session(bind=connection, join_transaction_mode="rollback_only") as session:
+            rules = ExchangeRuleEngine(session).import_json_file(_asset(_HISTORICAL_RULES))
+            with session.begin():
+                inserted = session.execute(
+                    sqlite_insert(Security.__table__).on_conflict_do_nothing(index_elements=["symbol"]),
+                    list(candidates.values()),
+                ).rowcount if candidates else 0
+                preserved = set(session.scalars(select(Security.symbol).where(
+                    Security.symbol.in_(candidates),
+                    Security.is_active.is_(True), Security.exchange == "HOSE", Security.security_type == "EQUITY",
+                )))
+            with session.begin():
+                calendar = CalendarService(session)
+                no_trading = [day.isoformat() for day in DEMO_DAYS if not (
+                    (record := calendar.trading_calendar("HOSE", as_of=day)) is not None
+                    and record.close_at(day) is not None
+                )]
+                due = {day.isoformat(): calendar.settlement_date(day, 2) for day in DEMO_DAYS}
+                has_trading_version = session.scalar(select(SystemConfig.config_id).where(
+                    SystemConfig.config_key == "exchange_trading_calendar:HOSE",
+                    SystemConfig.effective_from <= DEMO_DAYS[-1],
+                    or_(SystemConfig.effective_to.is_(None), SystemConfig.effective_to >= DEMO_DAYS[0]),
+                ).limit(1)) is not None
+                has_standard_version = session.scalar(select(SystemConfig.config_id).where(
+                    SystemConfig.config_key == SettlementCalendarManager.STANDARD_CONFIG_KEY,
+                    SystemConfig.effective_from <= DEMO_DAYS[-1],
+                    or_(SystemConfig.effective_to.is_(None), SystemConfig.effective_to >= DEMO_DAYS[0]),
+                ).limit(1)) is not None
+            if not has_trading_version:
+                ExchangeTradingCalendarManager(session).publish(
+                    exchange="HOSE", version="HOSE-DEMO-CAL-2026-11",
+                    effective_from=DEMO_DAYS[0], effective_to=date(2026, 11, 19),
+                    coverage_from=DEMO_DAYS[0], coverage_to=date(2026, 11, 19),
+                    holidays=frozenset(), make_up_days=frozenset(), trading_days=frozenset(available_days),
+                    closing_times={day: time(15) for day in available_days},
+                    source_reference="SIMULATED_RULE_POLICY: DATED_HOSE_DEMO_ARCHIVES",
+                )
+                no_trading = [day.isoformat() for day in DEMO_DAYS if day not in available_days]
+            if not has_standard_version:
+                base = next(
+                    spec for spec in manifest["calendars"] if spec["calendar_type"] == "SETTLEMENT"
+                )
+                start, end = DEMO_DAYS[0], date(2026, 11, 19)
+                spec = {
+                    **base, "version": "DEMO-VSDC26",
+                    "effective_from": start.isoformat(), "effective_to": end.isoformat(),
+                }
+                rows = _calendar_rows(spec, start)
+                CalendarService(
+                    session, settlement_config_key=SettlementCalendarManager.STANDARD_CONFIG_KEY,
+                ).import_csv_text(_csv_segment(_CSV_FIELDS, rows, start, end, start))
+                with session.begin():
+                    due = {day.isoformat(): CalendarService(session).settlement_date(day, 2) for day in DEMO_DAYS}
+    return {
+        "rules_inserted": rules, "securities_inserted": inserted, "securities_available": len(preserved),
+        "security_conflicts": sorted((set(candidates) - preserved) | conflicts),
+        "missing_trading_dates": no_trading, "settlement_due_dates": due,
+    }
+
+
 def main() -> int:
     """No network, schema DDL, UPDATE or DELETE; output contains config metadata only."""
     try:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--historical-demo", action="store_true", help="Seed the six offline HOSE simulation dates.")
+        args = parser.parse_args()
         manifest = json.loads(_asset(_MANIFEST).read_text(encoding="utf-8"))
         database = get_settings().database_path.resolve()
         if not database.is_file():
@@ -225,12 +329,20 @@ def main() -> int:
             return 1
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
             revisions = [row[0] for row in connection.execute("SELECT version_num FROM alembic_version")]
-        if len(revisions) != 1 or revisions[0] not in {manifest["required_revision"], "0028_market_display_cache"}:
-            print("BLOCKED: DATABASE_REVISION_MISMATCH; supported revisions 0027/0028; no data changed.")
+        supported = {"0029_scoped_liquidity", "0030_order_view_notification_state"} if args.historical_demo else {
+            manifest["required_revision"], "0028_market_display_cache", "0029_scoped_liquidity", "0030_order_view_notification_state",
+        }
+        if len(revisions) != 1 or revisions[0] not in supported:
+            print("BLOCKED: DATABASE_REVISION_MISMATCH; no data changed.")
             return 1
 
         # Delay engine creation until the existing file and revision are confirmed.
         from trading_simulator.data.database.connection import engine
+
+        if args.historical_demo:
+            result = _seed_historical_demo(engine, manifest)
+            print(json.dumps(result, default=str, ensure_ascii=True))
+            return 2 if result["missing_trading_dates"] or not all(result["settlement_due_dates"].values()) else 0
 
         operational_from = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
         report = {"seed_version": manifest["version"],

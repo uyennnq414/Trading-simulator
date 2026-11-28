@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / ".local" / "runtime-processes.json"
-VENV_ROOT = (ROOT / ".venv").resolve()
+VENV_PYTHON = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def windows_process_info(pid: int) -> tuple[str, str] | None:
@@ -31,6 +31,10 @@ def windows_process_info(pid: int) -> tuple[str, str] | None:
     ]
     kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    ntdll.NtQueryInformationProcess.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
     ntdll.NtQueryInformationProcess.restype = ctypes.c_long
     access = 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
     handle = kernel32.OpenProcess(access, False, pid)
@@ -91,28 +95,40 @@ def process_info(pid: int) -> tuple[str, str] | None:
         return None
 
 
-def path_is_within_venv(path: str) -> bool:
-    try:
-        # Keep the lexical path: on POSIX, .venv/bin/python is commonly a symlink
-        # to the system interpreter even though it was launched from this project.
-        candidate = Path(os.path.abspath(path))
-        lexical_venv = Path(os.path.abspath(ROOT / ".venv"))
-        candidate.relative_to(lexical_venv)
-        return True
-    except (OSError, ValueError):
-        return False
-
-
 def command_matches(role: str, command: str) -> bool:
-    normalized = command.replace("\\", "/").lower()
-    if role == "backend":
-        return "uvicorn" in normalized and "trading_simulator.app.main:app" in normalized
-    if role == "frontend":
-        return "streamlit" in normalized and "streamlit_app.py" in normalized
-    return False
+    normalized = os.path.normcase(command).replace("\\", "/")
+    executable = os.path.normcase(str(VENV_PYTHON)).replace("\\", "/")
+    role_args = {
+        "backend": "-m uvicorn trading_simulator.app.main:app",
+        "frontend": "-m streamlit run src/trading_simulator/app/streamlit_app.py",
+    }.get(role)
+    if role_args is None:
+        return False
+    # Match the launched venv path and exact module arguments. On Windows the
+    # venv launcher can forward this command line to a base interpreter child.
+    return any(
+        (normalized + " ").startswith(f"{prefix} {role_args} ")
+        for prefix in (executable, f'"{executable}"')
+    )
 
 
 def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -137,7 +153,7 @@ def stop_entry(entry: dict) -> bool:
         return True
 
     info = process_info(pid)
-    if not info or not path_is_within_venv(info[0]) or not command_matches(role, info[1]):
+    if not info or not command_matches(role, info[1]):
         print(f"Giữ nguyên PID {pid}: không xác minh được đây là tiến trình {role or 'ứng dụng'} của .venv dự án.")
         return False
 
@@ -159,7 +175,7 @@ def stop_entry(entry: dict) -> bool:
     deadline = time.monotonic() + 5
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
-    if pid_alive(pid) and os.name != "nt":
+    if pid_alive(pid) and os.name != "nt" and (info := process_info(pid)) and command_matches(role, info[1]):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
@@ -190,6 +206,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

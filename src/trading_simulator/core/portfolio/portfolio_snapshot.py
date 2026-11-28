@@ -1,9 +1,8 @@
-from datetime import UTC, date, datetime
-from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from trading_simulator.config.settings import ConfigError
@@ -40,15 +39,7 @@ class PortfolioSnapshotManager:
         *,
         idempotency_key: str,
         as_of: datetime | None = None,
-        snapshot_type: str = "INTRADAY",
-        trading_date: date | None = None,
-        source: str | None = None,
-        official_close_prices: dict[str, int] | None = None,
-        official_close_observed_at: Mapping[str, datetime] | None = None,
-        supersedes_snapshot_id: UUID | None = None,
-        correction_reason: str | None = None,
-        corrected_at: datetime | None = None,
-        correction_audit_id: UUID | None = None,
+        only_if_changed: bool = False,
     ) -> PortfolioSnapshot:
         """Snapshot creation is O(n) holdings; indexed idempotency is O(log n) on a miss."""
         if not idempotency_key.strip() or len(idempotency_key) > 128:
@@ -57,18 +48,6 @@ class PortfolioSnapshotManager:
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("Portfolio snapshot time must include a timezone.")
         timestamp = timestamp.astimezone(UTC)
-        if snapshot_type not in {"INTRADAY", "EOD"}:
-            raise ValueError("New snapshots must be INTRADAY or EOD.")
-        if snapshot_type == "EOD" and trading_date is None:
-            raise ValueError("EOD snapshots require a trading date.")
-        if supersedes_snapshot_id is not None and (
-            snapshot_type != "EOD"
-            or not correction_reason
-            or corrected_at is None
-            or correction_audit_id is None
-        ):
-            raise ValueError("Corrected EOD snapshots require complete audit metadata.")
-
         transaction = (
             self._session.begin_nested()
             if self._session.in_transaction()
@@ -86,6 +65,18 @@ class PortfolioSnapshotManager:
             if existing is not None:
                 result = existing
             else:
+                # Several fills can share one simulated instant (one quote event). Keep
+                # snapshot times strictly increasing in processing order so NAV change,
+                # drawdown and the equity curve never see duplicate timestamps.
+                latest = self._session.scalar(
+                    select(func.max(PortfolioSnapshot.snapshot_at)).where(
+                        PortfolioSnapshot.account_id == account_id
+                    )
+                )
+                if latest is not None:
+                    latest = latest.replace(tzinfo=latest.tzinfo or UTC).astimezone(UTC)
+                    if latest >= timestamp and latest - timestamp < timedelta(seconds=1):
+                        timestamp = latest + timedelta(microseconds=1)
                 self._session.scalar(
                     select(CashBalance)
                     .where(CashBalance.account_id == account_id)
@@ -104,8 +95,6 @@ class PortfolioSnapshotManager:
                     account_id,
                     as_of=timestamp,
                     positions=positions,
-                    market_prices_vnd=official_close_prices,
-                    market_price_observed_at=official_close_observed_at,
                 )
                 episode_rows = self._session.execute(
                     select(PositionEpisode.symbol, PositionEpisode.history_complete)
@@ -156,15 +145,21 @@ class PortfolioSnapshotManager:
                         for position in valuation.positions
                     ],
                     idempotency_key=idempotency_key,
-                    snapshot_type=snapshot_type,
-                    trading_date=trading_date,
-                    supersedes_snapshot_id=supersedes_snapshot_id,
-                    correction_reason=correction_reason,
-                    corrected_at=(corrected_at.astimezone(UTC) if corrected_at else None),
-                    correction_audit_id=correction_audit_id,
+                    snapshot_type="INTRADAY",
                 )
-                if source is not None and valuation.source != source:
-                    raise ConfigError("Snapshot source does not match the requested source.")
+                if only_if_changed:
+                    previous = self._session.scalar(select(PortfolioSnapshot).where(
+                        PortfolioSnapshot.account_id == account_id,
+                        PortfolioSnapshot.source == valuation.source,
+                        PortfolioSnapshot.quality_status == "VALID",
+                    ).order_by(PortfolioSnapshot.snapshot_at.desc(), PortfolioSnapshot.snapshot_id.desc()).limit(1))
+                    fields = ("cash_vnd", "securities_vnd", "receivables_vnd", "payables_vnd",
+                              "total_liabilities_vnd", "nav_vnd")
+                    if previous is not None and all(getattr(previous, field) == getattr(result, field) for field in fields):
+                        def without_mark_time(rows):
+                            return [{k: v for k, v in row.items() if k != "quote_observed_at"} for row in rows]
+                        if without_mark_time(previous.positions) == without_mark_time(result.positions):
+                            return previous
                 self._session.add(result)
                 self._session.flush()
         return result

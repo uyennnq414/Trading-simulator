@@ -4,17 +4,12 @@ import hashlib
 import json
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, inspect, insert, or_, select
 
-from trading_simulator.core.conditional_orders.conditional_order_service import (
-    ConditionalOrderService,
-    TradeObservation,
-)
 from trading_simulator.core.market.market_state import SessionStatus, TradeState
 from trading_simulator.data.database.models import (
-    ConditionalOrderRecord,
-    MarketIndexSnapshot,
     MarketEventReceipt,
     MarketQuote as MarketQuoteRecord,
     MarketSessionStatusObservation,
@@ -22,10 +17,11 @@ from trading_simulator.data.database.models import (
 )
 from trading_simulator.data.database.connection import retry_idempotent_operation
 from trading_simulator.data.ingestion.market_events import (
-    IndexEvent,
+    MarketMasterEvent,
     MarketEvent,
     MarketStatusEvent,
     QuoteEvent,
+    SecurityStatusEvent,
     TradeEvent,
 )
 from trading_simulator.data.validation.market_data_validator import MarketDataValidator
@@ -56,11 +52,70 @@ class MarketEventDispatcher:
             return await self._quote(event)
         if isinstance(event, TradeEvent):
             return await self._trade(event)
-        if isinstance(event, IndexEvent):
-            return await self._index(event)
+        if isinstance(event, MarketMasterEvent):
+            return await self._market_master(event)
         if isinstance(event, MarketStatusEvent):
             return await self._market_status(event)
+        if isinstance(event, SecurityStatusEvent):
+            return await self._security_status(event)
         raise TypeError("Unsupported market event type.")
+
+    async def _market_master(self, event: MarketMasterEvent) -> DispatchResult:
+        runtime = self._runtime.for_source(event.source)
+        source = runtime.source.value
+        symbol = event.symbol.strip().upper()
+        band = event.price_band
+        at = band.observed_at
+        if (
+            at.utcoffset() is None or at > datetime.now(UTC)
+            or at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date() != band.trading_date
+            or not event.source_event_id.strip() or not band.confirmation_reference.strip()
+            or any(type(value) is not int or value <= 0 for value in (band.floor, band.reference_price, band.ceiling))
+            or not band.floor <= band.reference_price <= band.ceiling
+        ):
+            return DispatchResult("MARKET_MASTER", "REJECTED", source, symbol, "INVALID_PRICE_BAND")
+        if source == "SSI" and not self._runtime.ssi_connected:
+            return DispatchResult("MARKET_MASTER", "DEFERRED", source, symbol, "SSI_STREAM_NOT_CONNECTED")
+        async with runtime.symbol_lock(symbol):
+            disposition = _watermark(runtime, "MARKET_MASTER", symbol, at, event.source_event_id)
+            if disposition:
+                return DispatchResult("MARKET_MASTER", disposition, source, symbol)
+            with self._runtime._session_factory() as session:
+                security = session.get(Security, symbol)
+                if security is None or security.exchange != event.exchange.upper() or security.security_type != "EQUITY":
+                    return DispatchResult("MARKET_MASTER", "DEFERRED", source, symbol, "SECURITY_MASTER_UNAVAILABLE")
+            current = runtime.market_state.confirmed_price_band(symbol)
+            if current is None or current.observed_at < at:
+                runtime.market_state.update_confirmed_price_band(symbol, band)
+            elif current != band:
+                return DispatchResult("MARKET_MASTER", "STALE", source, symbol)
+            _remember(runtime, "MARKET_MASTER", symbol, at, event.source_event_id)
+        await self._runtime.dispatch_after_commit(runtime.source, symbol)
+        return DispatchResult("MARKET_MASTER", "ACCEPTED", source, symbol)
+
+    async def _security_status(self, event: SecurityStatusEvent) -> DispatchResult:
+        runtime = self._runtime.for_source(event.source)
+        source = runtime.source.value
+        symbol = event.symbol.strip().upper()
+        at = _utc(event.observed_at)
+        status = event.status.strip().upper()
+        reason = _event_validation(event.source_event_id, at)
+        if reason or not symbol or not status or at > datetime.now(UTC):
+            return DispatchResult("SECURITY_STATUS", "REJECTED", source, symbol, reason or "INVALID_SECURITY_STATUS")
+        if source == "SSI" and not self._runtime.ssi_connected:
+            return DispatchResult("SECURITY_STATUS", "DEFERRED", source, symbol, "SSI_STREAM_NOT_CONNECTED")
+        async with runtime.symbol_lock(symbol):
+            disposition = _watermark(runtime, "SECURITY_STATUS", symbol, at, event.source_event_id)
+            if disposition:
+                return DispatchResult("SECURITY_STATUS", disposition, source, symbol)
+            if event.price_band is not None:
+                if event.price_band.observed_at > at:
+                    return DispatchResult("SECURITY_STATUS", "REJECTED", source, symbol, "INVALID_PRICE_BAND_TIMESTAMP")
+                runtime.market_state.update_confirmed_price_band(symbol, event.price_band)
+            runtime.market_state.update_security_status(symbol, status)
+            _remember(runtime, "SECURITY_STATUS", symbol, at, event.source_event_id)
+        await self._runtime.dispatch_after_commit(runtime.source, symbol)
+        return DispatchResult("SECURITY_STATUS", "ACCEPTED", source, symbol)
 
     async def _quote(self, event: QuoteEvent) -> DispatchResult:
         at = _utc(event.quote.observed_at)
@@ -192,262 +247,47 @@ class MarketEventDispatcher:
         )
 
     async def _trade(self, event: TradeEvent) -> DispatchResult:
-        try:
-            runtime = self._runtime.for_source(event.source)
-        except ValueError:
-            return DispatchResult("TRADE", "REJECTED", event.source, event.symbol.upper(), "INVALID_SOURCE")
+        """Keep validated trades separate from the bid/ask liquidity budget."""
+        runtime = self._runtime.for_source(event.source)
+        source = runtime.source.value
         symbol = event.symbol.strip().upper()
-        if runtime.source.value == "SSI":
-            return DispatchResult("TRADE", "BLOCKED", "SSI", symbol, "SSI_TRADE_CONTRACT_UNCONFIRMED")
+        if event.observed_at.utcoffset() is None:
+            return DispatchResult("TRADE", "REJECTED", source, symbol, "UNCONFIRMED_TRADE_TIMESTAMP")
         at = _utc(event.observed_at)
         reason = _event_validation(event.source_event_id, at)
-        if reason:
-            return DispatchResult("TRADE", "REJECTED", runtime.source.value, symbol, reason)
-        if (
-            not event.valid
-            or event.quarantined
-            or not hasattr(event.price, "is_finite")
-            or not event.price.is_finite()
-            or event.price <= 0
-            or event.quantity <= 0
+        if (reason or not symbol or not event.valid or event.quarantined
+            or not event.price.is_finite() or event.price <= 0
+            or type(event.quantity) is not int or event.quantity <= 0
+            or at > datetime.now(UTC)):
+            return DispatchResult("TRADE", "REJECTED", source, symbol, reason or "INVALID_TRADE")
+        if source == "SSI" and (
+            not self._runtime.ssi_connected or event.price != event.price.to_integral_value()
+            or event.valid_until is None or event.valid_until.utcoffset() is None
+            or datetime.now(UTC) >= event.valid_until
         ):
-            return DispatchResult("TRADE", "REJECTED", runtime.source.value, symbol, "INVALID_OR_QUARANTINED_TRADE")
+            return DispatchResult("TRADE", "DEFERRED", source, symbol, "SSI_VERIFIED_FRESH_TRADE_REQUIRED")
         async with runtime.symbol_lock(symbol):
-            with self._runtime._session_factory() as session:
-                inspector = inspect(session.connection())
-                if not inspector.has_table(ConditionalOrderRecord.__tablename__):
-                    return DispatchResult("TRADE", "BLOCKED", runtime.source.value, symbol, "CONDITIONAL_ORDER_SCHEMA_UNAVAILABLE")
-                if not inspector.has_table(MarketEventReceipt.__tablename__):
-                    return DispatchResult("TRADE", "BLOCKED", runtime.source.value, symbol, "MARKET_EVENT_RECEIPT_MIGRATION_REQUIRED")
-                security_record = session.get(Security, symbol)
-                if security_record is None:
-                    return DispatchResult("TRADE", "REJECTED", runtime.source.value, symbol, "SECURITY_NOT_FOUND")
-                market_status = runtime.market_state.session(security_record.exchange)
-                if market_status is None:
-                    return DispatchResult("TRADE", "DEFERRED", runtime.source.value, symbol, "MARKET_STATE_UNAVAILABLE")
-                if not market_status.confirmed:
-                    return DispatchResult("TRADE", "DEFERRED", runtime.source.value, symbol, "FRESH_MARKET_STATUS_REQUIRED")
-                payload = {
-                    "source": runtime.source.value,
-                    "symbol": symbol,
-                    "source_event_id": event.source_event_id,
-                    "observed_at": at.isoformat(),
-                    "price": str(event.price),
-                    "quantity": event.quantity,
-                    "valid": event.valid,
-                    "quarantined": event.quarantined,
-                }
-                fingerprint = _fingerprint(payload)
-                receipt = session.scalar(select(MarketEventReceipt).where(
-                    MarketEventReceipt.source == runtime.source.value,
-                    MarketEventReceipt.event_type == "TRADE",
-                    MarketEventReceipt.scope_key == symbol,
-                    MarketEventReceipt.source_event_id == event.source_event_id,
-                ))
-                if receipt is not None:
-                    if receipt.fingerprint != fingerprint:
-                        return DispatchResult("TRADE", "QUARANTINED", runtime.source.value, symbol, "EVENT_ID_COLLISION")
-                    if receipt.status == "PROCESSED":
-                        _remember(runtime, "TRADE", symbol, at, event.source_event_id)
-                        return DispatchResult("TRADE", "DUPLICATE", runtime.source.value, symbol)
-                    if receipt.status == "QUARANTINED":
-                        return DispatchResult("TRADE", "QUARANTINED", runtime.source.value, symbol)
-                else:
-                    latest_market_at = _latest_symbol_time(runtime, symbol)
-                    if latest_market_at is not None and at < latest_market_at:
-                        return DispatchResult("TRADE", "STALE", runtime.source.value, symbol)
-                    latest_at = session.scalar(select(func.max(MarketEventReceipt.observed_at)).where(
-                        MarketEventReceipt.source == runtime.source.value,
-                        MarketEventReceipt.event_type == "TRADE",
-                        MarketEventReceipt.scope_key == symbol,
-                    ))
-                    if latest_at is not None:
-                        latest_at = latest_at.replace(tzinfo=UTC) if latest_at.tzinfo is None else latest_at
-                        if at < latest_at:
-                            return DispatchResult("TRADE", "STALE", runtime.source.value, symbol)
-                        if at == latest_at:
-                            return DispatchResult("TRADE", "QUARANTINED", runtime.source.value, symbol, "DUPLICATE_TIMESTAMP")
-                    receipt = MarketEventReceipt(
-                        source=runtime.source.value,
-                        event_type="TRADE",
-                        scope_key=symbol,
-                        source_event_id=event.source_event_id,
-                        observed_at=at,
-                        fingerprint=fingerprint,
-                        payload=payload,
-                        status="PENDING",
-                    )
-                    session.add(receipt)
-                    session.commit()
-                prior_pending = session.scalar(
-                    select(MarketEventReceipt.receipt_id)
-                    .where(
-                        MarketEventReceipt.source == runtime.source.value,
-                        MarketEventReceipt.event_type == "TRADE",
-                        MarketEventReceipt.scope_key == symbol,
-                        MarketEventReceipt.status == "PENDING",
-                        MarketEventReceipt.observed_at < at,
-                    )
-                    .order_by(MarketEventReceipt.observed_at, MarketEventReceipt.receipt_id)
-                    .limit(1)
-                )
-                if prior_pending is not None:
-                    return DispatchResult("TRADE", "DEFERRED", runtime.source.value, symbol, "PRIOR_TRADE_EVENT_PENDING")
-                if not market_status.matching_allowed:
-                    receipt.status = "PROCESSED"
-                    receipt.processed_at = datetime.now(UTC)
-                    session.commit()
-                    _remember(runtime, "TRADE", symbol, at, event.source_event_id)
-                    return DispatchResult("TRADE", "IGNORED", runtime.source.value, symbol, "MATCHING_NOT_ALLOWED")
-                receipt_id = receipt.receipt_id
-                session.commit()
-            cursor: UUID | None = None
-            activated = 0
-            while True:
-                with self._runtime._session_factory() as session:
-                    statement = (
-                        select(ConditionalOrderRecord.simulation_session_id)
-                        .where(
-                            ConditionalOrderRecord.symbol == symbol,
-                            ConditionalOrderRecord.market_data_source == runtime.source.value,
-                            ConditionalOrderRecord.status == "ACTIVE",
-                            *([ConditionalOrderRecord.simulation_session_id > cursor] if cursor else []),
-                        )
-                        .distinct()
-                        .order_by(ConditionalOrderRecord.simulation_session_id)
-                        .limit(512)
-                    )
-                    session_ids = list(session.scalars(statement))
-                    session.commit()
-                if not session_ids:
-                    break
-                cursor = session_ids[-1]
-                for simulation_session_id in session_ids:
-                    with self._runtime._session_factory() as session:
-                        results = ConditionalOrderService(session).process_trade_event(
-                            TradeObservation(
-                                simulation_session_id=simulation_session_id,
-                                symbol=symbol,
-                                source=runtime.source.value,
-                                source_event_id=event.source_event_id,
-                                observed_at=at,
-                                price=event.price,
-                                quantity=event.quantity,
-                                valid=event.valid,
-                                quarantined=event.quarantined,
-                            ),
-                            market_state=runtime.market_state,
-                        )
-                        for result in results:
-                            if result.managed_order is not None:
-                                runtime.oms.restore_order(result.managed_order)
-                                activated += 1
-            _remember(runtime, "TRADE", symbol, at, event.source_event_id)
-            runtime.market_state.update_trade(
-                symbol,
-                TradeState(event.source_event_id, at, event.price, event.quantity),
-            )
-            self._runtime.invalidate_liquidity_after(runtime.source, symbol, at)
-            with self._runtime._session_factory() as session:
-                receipt = session.get(MarketEventReceipt, receipt_id)
-                if receipt is not None and receipt.status == "PENDING":
-                    receipt.status = "PROCESSED"
-                    receipt.processed_at = datetime.now(UTC)
-                    session.commit()
-        matching = await self._runtime.dispatch_symbol(runtime.source, symbol)
-        return DispatchResult("TRADE", "ACCEPTED", runtime.source.value, symbol, f"activated={activated}; matching={matching}")
-
-    async def _index(self, event: IndexEvent) -> DispatchResult:
-        try:
-            runtime = self._runtime.for_source(event.source)
-        except ValueError:
-            return DispatchResult("INDEX", "REJECTED", event.source, event.index_code.upper(), "INVALID_SOURCE")
-        code = event.index_code.strip().upper()
-        at = _utc(event.observed_at)
-        reason = _event_validation(event.source_event_id, at)
-        if reason:
-            return DispatchResult("INDEX", "REJECTED", runtime.source.value, code, reason)
-        if not hasattr(event.value, "is_finite") or not event.value.is_finite() or event.value <= 0:
-            return DispatchResult("INDEX", "REJECTED", runtime.source.value, code, "INVALID_INDEX_VALUE")
-        if event.price_type not in {"UNKNOWN", "REALTIME", "OFFICIAL_CLOSE", "POLICY_VALUATION"}:
-            return DispatchResult("INDEX", "REJECTED", runtime.source.value, code, "INVALID_PRICE_TYPE")
-        if event.price_type == "OFFICIAL_CLOSE" and (
-            event.trading_date is None or not event.confirmation_reference
-        ):
-            return DispatchResult("INDEX", "REJECTED", runtime.source.value, code, "CLOSE_CONFIRMATION_REQUIRED")
-        async with runtime.symbol_lock(f"INDEX:{code}"):
-            disposition = _watermark(runtime, "INDEX", code, at, event.source_event_id)
+            disposition = _watermark(runtime, "TRADE", symbol, at, event.source_event_id)
             if disposition:
-                return DispatchResult("INDEX", disposition, runtime.source.value, code)
+                return DispatchResult("TRADE", disposition, source, symbol)
             with self._runtime._session_factory() as session:
-                columns = {column["name"] for column in inspect(session.connection()).get_columns("market_index_snapshots")}
-                if not {"index_code", "source", "observed_at", "value"}.issubset(columns):
-                    return DispatchResult("INDEX", "BLOCKED", runtime.source.value, code, "INDEX_SNAPSHOT_SCHEMA_UNAVAILABLE")
-                if not inspect(session.connection()).has_table(MarketEventReceipt.__tablename__):
-                    return DispatchResult("INDEX", "BLOCKED", runtime.source.value, code, "MARKET_EVENT_RECEIPT_MIGRATION_REQUIRED")
-                latest_at = session.scalar(select(func.max(MarketIndexSnapshot.observed_at)).where(
-                    MarketIndexSnapshot.index_code == code,
-                    MarketIndexSnapshot.source == runtime.source.value,
-                ))
-                if latest_at is not None:
-                    latest_at = latest_at.replace(tzinfo=UTC) if latest_at.tzinfo is None else latest_at
-                    if at < latest_at:
-                        return DispatchResult("INDEX", "STALE", runtime.source.value, code)
-                receipt_disposition = _completed_receipt(
-                    session,
-                    source=runtime.source.value,
-                    event_type="INDEX",
-                    scope=code,
-                    event_id=event.source_event_id,
-                    at=at,
+                if session.get(Security, symbol) is None:
+                    return DispatchResult("TRADE", "DEFERRED", source, symbol, "SECURITY_MASTER_UNAVAILABLE")
+                disposition = _completed_receipt(
+                    session, source=source, event_type="TRADE", scope=symbol,
+                    event_id=event.source_event_id, at=at,
                     payload={
-                        "source": runtime.source.value,
-                        "index_code": code,
+                        "price": str(event.price), "quantity": event.quantity,
                         "observed_at": at.isoformat(),
-                        "value": str(event.value),
-                        "trading_date": event.trading_date.isoformat() if event.trading_date else None,
-                        "price_type": event.price_type,
-                        "confirmation_reference": event.confirmation_reference,
+                        **({"valid_until": event.valid_until.isoformat()} if event.valid_until is not None else {}),
                     },
                 )
-                if receipt_disposition:
-                    return DispatchResult("INDEX", receipt_disposition, runtime.source.value, code)
-                existing = session.execute(
-                    select(MarketIndexSnapshot.value).where(
-                        MarketIndexSnapshot.index_code == code,
-                        MarketIndexSnapshot.source == runtime.source.value,
-                        MarketIndexSnapshot.observed_at == at,
-                    )
-                ).scalar_one_or_none()
-                if existing is not None:
-                    if existing == event.value:
-                        _remember(runtime, "INDEX", code, at, event.source_event_id)
-                        session.commit()
-                        return DispatchResult("INDEX", "DUPLICATE", runtime.source.value, code)
-                    return DispatchResult("INDEX", "QUARANTINED", runtime.source.value, code, "TIMESTAMP_COLLISION")
-                values = {
-                    "index_code": code,
-                    "source": runtime.source.value,
-                    "observed_at": at,
-                    "value": event.value,
-                }
-                metadata_values = {
-                    "trading_date": event.trading_date,
-                    "price_type": event.price_type,
-                    "confirmation_reference": event.confirmation_reference,
-                }
-                if (
-                    event.trading_date is not None
-                    or event.price_type != "UNKNOWN"
-                    or event.confirmation_reference is not None
-                ):
-                    if not set(metadata_values).issubset(columns):
-                        return DispatchResult("INDEX", "BLOCKED", runtime.source.value, code, "INDEX_CONFIRMATION_SCHEMA_UNAVAILABLE")
-                    values.update(metadata_values)
-                session.execute(insert(MarketIndexSnapshot.__table__).values(**values))
+                if disposition:
+                    return DispatchResult("TRADE", disposition, source, symbol)
                 session.commit()
-            _remember(runtime, "INDEX", code, at, event.source_event_id)
-            return DispatchResult("INDEX", "ACCEPTED", runtime.source.value, code)
+            runtime.market_state.update_trade(symbol, TradeState(event.source_event_id, at, event.price, event.quantity))
+            _remember(runtime, "TRADE", symbol, at, event.source_event_id)
+        return DispatchResult("TRADE", "ACCEPTED", source, symbol)
 
     async def _market_status(self, event: MarketStatusEvent) -> DispatchResult:
         try:
@@ -460,15 +300,16 @@ class MarketEventDispatcher:
         if reason or event.status.upper() not in {"OPEN", "CLOSED"}:
             return DispatchResult("MARKET_STATUS", "REJECTED", runtime.source.value, exchange, reason or "INVALID_STATUS")
         phase = event.market_phase.strip().upper() if event.market_phase else event.status.upper()
+        if runtime.source.value == "SSI" and not self._runtime.ssi_connected:
+            return DispatchResult("MARKET_STATUS", "DEFERRED", "SSI", exchange, "SSI_STREAM_NOT_CONNECTED")
+        if at > datetime.now(UTC) or at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date() != event.trading_date:
+            return DispatchResult("MARKET_STATUS", "REJECTED", runtime.source.value, exchange, "INVALID_MARKET_STATUS_TIME")
         if event.matching_allowed and (phase != "CONTINUOUS" or event.status.upper() != "OPEN"):
             return DispatchResult("MARKET_STATUS", "REJECTED", runtime.source.value, exchange, "INCONSISTENT_MATCHING_STATE")
         async with runtime.symbol_lock(f"EXCHANGE:{exchange}"):
             disposition = _watermark(runtime, "MARKET_STATUS", exchange, at, event.source_event_id)
             if disposition:
                 if disposition == "DUPLICATE" and event.matching_allowed:
-                    resumed = await self._runtime.resume_pending_trades(
-                        runtime.source, exchange
-                    )
                     matched = await self._runtime.dispatch_exchange(
                         runtime.source, exchange
                     )
@@ -477,7 +318,7 @@ class MarketEventDispatcher:
                         "DUPLICATE",
                         runtime.source.value,
                         exchange,
-                        f"trades_resumed={resumed}; symbols_dispatched={matched}",
+                        f"symbols_dispatched={matched}",
                     )
                 return DispatchResult("MARKET_STATUS", disposition, runtime.source.value, exchange)
             with self._runtime._session_factory() as session:
@@ -561,22 +402,18 @@ class MarketEventDispatcher:
             runtime.market_state.update_session(
                 SessionStatus(exchange, phase, event.matching_allowed, at)
             )
-            self._runtime.invalidate_all_liquidity(runtime.source)
+            if runtime.source.value != "SSI" or not event.matching_allowed:
+                self._runtime.invalidate_all_liquidity(runtime.source)
             _remember(runtime, "MARKET_STATUS", exchange, at, event.source_event_id)
         matched_symbols = 0
-        resumed = (
-            await self._runtime.resume_pending_trades(runtime.source, exchange)
-            if event.matching_allowed
-            else 0
-        )
         if event.matching_allowed:
             matched_symbols = await self._runtime.dispatch_exchange(runtime.source, exchange)
-            return DispatchResult("MARKET_STATUS", "ACCEPTED", runtime.source.value, exchange, f"trades_resumed={resumed}; symbols_dispatched={matched_symbols}")
+            return DispatchResult("MARKET_STATUS", "ACCEPTED", runtime.source.value, exchange, f"symbols_dispatched={matched_symbols}")
         return DispatchResult("MARKET_STATUS", "ACCEPTED", runtime.source.value, exchange)
 
 
 def _event_validation(event_id: str, at: datetime) -> str | None:
-    if not event_id.strip() or len(event_id) > 128:
+    if not isinstance(event_id, str) or not event_id.strip() or len(event_id) > 128:
         return "INVALID_SOURCE_EVENT_ID"
     if at.tzinfo is None or at.utcoffset() is None:
         return "INVALID_TIMESTAMP"

@@ -3,19 +3,23 @@ import json
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from trading_simulator.data.database.models import MarketSnapshotAudit, MarketSnapshotState
+from trading_simulator.data.database.models import (
+    MarketSnapshotAudit, MarketSnapshotState, ScopedMarketSnapshotState,
+)
 
 
 class MarketSnapshotReconciliationRepository:
     """Persist raw snapshot attempts and lock per-symbol sequence watermarks."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, simulation_session_id: UUID | None = None) -> None:
         self._session = session
+        self._scope = simulation_session_id
 
     def save_display_observations(self, observations: list[dict[str, Any]]) -> int:
         """Append at most 512 observations atomically, O(B) application RAM.
@@ -26,7 +30,7 @@ class MarketSnapshotReconciliationRepository:
         batch = {}
         for event in observations[:512]:
             if event.get("source") != "SSI" or event.get("event_type") not in {
-                "TRADE", "QUOTE", "MARKET_MASTER", "MARKET_FLAG", "MARKET_STATUS", "INDEX_TICK"
+                "TRADE", "QUOTE", "MARKET_MASTER", "MARKET_FLAG", "MARKET_STATUS"
             }:
                 continue
             symbol = event.get("symbol") or event.get("board")
@@ -61,7 +65,7 @@ class MarketSnapshotReconciliationRepository:
         # One set query for the latest observations of the batch's symbols.
         latest = self._display_rows({item[0] for item in batch.values()})
         watermarks = {(row.get("event_type"), row.get("symbol") or row.get("board")): row for row in latest}
-        written = 0
+        rows = []
         for fingerprint, (symbol, received, event) in batch.items():
             if fingerprint in existing:
                 continue
@@ -79,15 +83,15 @@ class MarketSnapshotReconciliationRepository:
                         continue
                     if old_at.utcoffset() != new_at.utcoffset() or new_at < old_at:
                         continue
-            self._session.add(MarketSnapshotAudit(
-                source="SSI", fingerprint=fingerprint, symbol=symbol,
-                source_event_id=None, sequence=None, observed_at=None,
-                status="OBSERVATION_ONLY", reason="DISPLAY_ONLY_NOT_EXECUTION_DATA",
-                raw_payload=event, created_at=received.astimezone(UTC),
-            ))
-            written += 1
-        self._session.flush()
-        return written
+            rows.append({
+                "source": "SSI", "fingerprint": fingerprint, "symbol": symbol,
+                "status": "OBSERVATION_ONLY", "reason": "DISPLAY_ONLY_NOT_EXECUTION_DATA",
+                "raw_payload": event, "created_at": received.astimezone(UTC),
+            })
+        if rows:
+            # Omit scoped execution columns so display-only startup can still use revision 0028.
+            self._session.execute(sqlite_insert(MarketSnapshotAudit.__table__), rows)
+        return len(rows)
 
     def latest_display_observations(self, symbol: str) -> list[dict[str, Any]]:
         """One ranked query, at most six result rows and O(1) application RAM.
@@ -126,12 +130,38 @@ class MarketSnapshotReconciliationRepository:
         ).subquery()
         return [row for row in self._session.scalars(select(ranked.c.payload).where(ranked.c.rank == 1)) if isinstance(row, dict)]
 
+    def validated_observed_at(self, source: str, fingerprint: str | None) -> datetime | None:
+        if not fingerprint:
+            return None
+        value = self._session.scalar(
+            select(MarketSnapshotAudit.observed_at).where(
+                MarketSnapshotAudit.source == source,
+                MarketSnapshotAudit.simulation_session_id == self._scope,
+                MarketSnapshotAudit.fingerprint == fingerprint,
+                MarketSnapshotAudit.status == "VALIDATED",
+            ).limit(1)
+        )
+        if value is not None and value.utcoffset() is None:
+            return value.replace(tzinfo=UTC)
+        return value
+
+    def validated_depth(self, source: str, fingerprint: str) -> dict | None:
+        if not fingerprint:
+            return None
+        return self._session.scalar(select(MarketSnapshotAudit.normalized_payload).where(
+            MarketSnapshotAudit.source == source,
+            MarketSnapshotAudit.simulation_session_id == self._scope,
+            MarketSnapshotAudit.fingerprint == fingerprint,
+            MarketSnapshotAudit.status == "VALIDATED",
+        ).limit(1))
+
     def fingerprint_seen(self, source: str, fingerprint: str) -> bool:
         return (
             self._session.scalar(
                 select(MarketSnapshotAudit.audit_id)
                 .where(
                     MarketSnapshotAudit.source == source,
+                    MarketSnapshotAudit.simulation_session_id == self._scope,
                     MarketSnapshotAudit.fingerprint == fingerprint,
                 )
                 .limit(1)
@@ -155,6 +185,7 @@ class MarketSnapshotReconciliationRepository:
     ) -> MarketSnapshotAudit:
         audit = MarketSnapshotAudit(
             source=source,
+            simulation_session_id=self._scope,
             fingerprint=fingerprint,
             source_event_id=source_event_id,
             symbol=symbol,
@@ -169,23 +200,24 @@ class MarketSnapshotReconciliationRepository:
         self._session.flush()
         return audit
 
-    def lock_state(self, source: str, symbol: str) -> MarketSnapshotState:
+    def lock_state(self, source: str, symbol: str) -> MarketSnapshotState | ScopedMarketSnapshotState:
+        model = MarketSnapshotState
         values = {
             "source": source,
             "symbol": symbol,
             "last_sequence": 0,
             "last_fingerprint": "",
         }
-        statement = sqlite_insert(MarketSnapshotState).values(**values).on_conflict_do_nothing(
-            index_elements=["source", "symbol"]
-        )
+        columns = ["source", "symbol"]
+        if self._scope is not None:
+            model = ScopedMarketSnapshotState
+            columns.insert(1, "simulation_session_id")
+            values.update(simulation_session_id=self._scope, updated_at=datetime.now(UTC))
+        statement = sqlite_insert(model).values(**values).on_conflict_do_nothing(index_elements=columns)
         self._session.execute(statement)
         state = self._session.scalar(
-            select(MarketSnapshotState)
-            .where(
-                MarketSnapshotState.source == source,
-                MarketSnapshotState.symbol == symbol,
-            )
+            select(model)
+            .filter_by(**{column: values[column] for column in columns})
             .with_for_update()
             .execution_options(populate_existing=True)
         )

@@ -36,6 +36,7 @@ class SSIMarketSnapshot:
     source_event_id: str | None = None
     sequence: int | None = None
     semantics: str | None = None
+    fingerprint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +88,8 @@ class SharedMarketLiquidityPool:
             raise ValueError(f"Unsupported market data source: {source!r}.") from exc
         self._snapshot_repository = snapshot_repository
         self._liquidity_repository = liquidity_repository
+        if liquidity_repository is not None and liquidity_repository.source not in (None, self.source):
+            raise ConfigError("Persistent liquidity scope does not match the market source.")
         self._levels: dict[UUID, LiquidityLevel] = {}
         self._level_keys: dict[tuple[str, OrderSide, int], UUID] = {}
         self._reconciliation_symbols: set[str] = set()
@@ -107,10 +110,8 @@ class SharedMarketLiquidityPool:
         observed_at: datetime,
     ) -> tuple[UUID, bool]:
         """Ingest one snapshot level once; lookup/insert is O(1) average under the lock."""
-        if self.source == MarketDataSource.SSI:
-            raise ConfigError(
-                "SSI depth must be received as a whole quote and held for reconciliation."
-            )
+        if self.source != MarketDataSource.FAKE:
+            raise ConfigError("Observed depth must enter through its source-specific validation.")
         if price <= 0 or observed_quantity < 0 or not source_event_id.strip():
             raise ValueError("Liquidity snapshot requires positive price, nonnegative quantity, and ID.")
         normalized_symbol = symbol.upper()
@@ -164,6 +165,8 @@ class SharedMarketLiquidityPool:
             raise ConfigError("SSI snapshots cannot be recorded in a non-SSI liquidity pool.")
         if self._snapshot_repository is None:
             raise ConfigError("SSI snapshot receipts require a transactional repository.")
+        if self.simulation_session_id is not None:
+            raise ConfigError("Scoped SSI depth requires the snapshot reconciliation pipeline.")
         if not snapshot.symbol.strip() or (not snapshot.bids and not snapshot.asks):
             raise ValueError("SSI snapshot requires a symbol and at least one bid or ask.")
         levels = [
@@ -204,15 +207,16 @@ class SharedMarketLiquidityPool:
             return SnapshotReceipt(fingerprint, disposition, snapshot.source_event_id)
 
     async def apply_validated_ssi_snapshot(
-        self, snapshot: SSIMarketSnapshot, fingerprint: str
+        self, snapshot: SSIMarketSnapshot, fingerprint: str, *,
+        previous_depth: dict[tuple[str, int], int] | None = None,
     ) -> bool:
-        """Replace one sequenced full SSI book while retaining reservations and fills."""
+        """Apply one verified sequenced depth view while retaining reservations and fills."""
         if self.source != MarketDataSource.SSI:
             raise ConfigError("Validated SSI liquidity cannot enter a non-SSI pool.")
         if snapshot.sequence is None or snapshot.sequence <= 0:
             raise ConfigError("SSI liquidity requires an adapter-provided sequence watermark.")
-        if snapshot.semantics != "FULL_BOOK":
-            raise ConfigError("SSI liquidity requires verified full-book snapshot semantics.")
+        if snapshot.semantics not in {"FULL_BOOK", "VISIBLE_DEPTH"}:
+            raise ConfigError("SSI liquidity requires verified current-depth semantics.")
 
         async with self._lock:
             if self._liquidity_repository is not None:
@@ -222,6 +226,7 @@ class SharedMarketLiquidityPool:
                     asks=tuple((item.price, item.quantity) for item in snapshot.asks),
                     source_event_id=snapshot.source_event_id,
                     observed_at=snapshot.observed_at,
+                    previous_depth=previous_depth,
                 )
                 if needs_reconciliation:
                     self._reconciliation_symbols.add(snapshot.symbol.upper())
@@ -446,6 +451,10 @@ class SharedMarketLiquidityPool:
             if self._liquidity_repository is not None
             else None
         )
+
+    @property
+    def simulation_session_id(self) -> UUID | None:
+        return self._liquidity_repository.simulation_session_id if self._liquidity_repository else None
 
     def _get_level(self, pool_id: UUID) -> LiquidityLevel:
         try:

@@ -1,4 +1,5 @@
-from datetime import date, datetime
+from collections.abc import Callable
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -39,6 +40,8 @@ class TradingService:
         band_rule: dict[str, object],
         matching_until: datetime | None = None,
         lot_size: int = 1,
+        ssi_book_eligible: Callable[[datetime], bool] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> list[Execution]:
         return await self._terminal.match_order(
             order_id,
@@ -50,6 +53,8 @@ class TradingService:
             band_rule=band_rule,
             matching_until=matching_until,
             lot_size=lot_size,
+            ssi_book_eligible=ssi_book_eligible,
+            clock=clock,
         )
 
     def settle_due(self, *, as_of: date, page_size: int = 100) -> int:

@@ -5,8 +5,6 @@ from sqlalchemy.orm import Session
 
 from trading_simulator.config.constants import OrderSide, OrderType
 from trading_simulator.config.settings import ConfigError
-from trading_simulator.core.portfolio.portfolio_valuation import PortfolioValuator
-from trading_simulator.core.risk.margin_manager import MarginManager
 from trading_simulator.data.database.models import (
     CashBalance,
     Order,
@@ -27,7 +25,6 @@ class CashReservationService:
     def __init__(self, session: Session) -> None:
         self._session = session
         self._policies = PolicyManager(session)
-        self._valuator = PortfolioValuator(session)
 
     def reserve_order(
         self,
@@ -266,18 +263,9 @@ class CashReservationService:
         reservation.reserved_securities_quantity -= quantity
         reservation.remaining_quantity = remaining_quantity
         reservation.fee_incurred_vnd += actual_fee_vnd
+        reservation.fee_reserved_vnd = 0
         if remaining_quantity == 0:
             reservation.status = "CONSUMED"
-            reservation.fee_reserved_vnd = 0
-        else:
-            reserve_price = reservation.reserve_price_vnd
-            if reserve_price is None or reserve_price <= 0:
-                raise ConfigError("SELL fee reservation requires a valid maximum price.")
-            reservation.fee_reserved_vnd = policy.fee_vnd(
-                reserve_price * remaining_quantity,
-                policy.sell_fee_rate,
-                minimum_fee_vnd=policy.minimum_fee_vnd,
-            )
         return reservation
 
     def _reserve_buy_amount(
@@ -295,49 +283,18 @@ class CashReservationService:
             raise ConfigError(
                 f"{order_type.value} BUY reservation requires a valid maximum price."
             )
-        gross = price * quantity
-        fee = policy.fee_vnd(
-            gross,
-            policy.buy_fee_rate,
-            minimum_fee_vnd=policy.minimum_fee_vnd,
-        )
-        total_due = gross + fee
         account = self._session.get(SimulationAccount, account_id)
+        if account is None or account.account_type != "CASH":
+            raise ReservationRejected("Only CASH accounts can reserve new orders.")
         balance = self._locked_balance(account_id)
-        if account is None:
-            raise ConfigError(f"Unknown simulation account {account_id}.")
-        available_cash = (
-            balance.balance_vnd - balance.reserved_vnd - balance.order_reserved_vnd
-        )
-        cash_amount = min(total_due, available_cash)
-        margin_amount = total_due - cash_amount
-        if margin_amount:
-            if account.account_type != "MARGIN" or symbol.upper() not in policy.margin_eligible_symbols:
-                raise ReservationRejected(
-                    "Insufficient cash; this security/account is not margin eligible."
-                )
-            marked_positions = self._valuator.marked_positions(account_id, policy)
-            collateral = MarginManager.eligible_collateral(
-                cash_vnd=balance.balance_vnd,
-                positions=marked_positions,
-                policy=policy,
-            )
-            maximum_debt = MarginManager.maximum_debt_vnd(collateral, policy)
-            if (
-                balance.margin_debt_vnd
-                + balance.reserved_margin_vnd
-                + balance.order_reserved_margin_vnd
-                + margin_amount
-                > maximum_debt
-            ):
-                raise ReservationRejected(
-                    "Purchase exceeds configured collateral-backed margin capacity."
-                )
-        balance.order_reserved_vnd += cash_amount
-        balance.order_reserved_margin_vnd += margin_amount
-        reservation.reserved_cash_vnd = cash_amount
-        reservation.reserved_margin_vnd = margin_amount
-        reservation.fee_reserved_vnd = fee
+        required = price * quantity
+        available = balance.balance_vnd - balance.reserved_vnd - balance.order_reserved_vnd
+        if available < required:
+            raise ReservationRejected("Insufficient available cash.")
+        balance.order_reserved_vnd += required
+        reservation.reserved_cash_vnd = required
+        reservation.reserved_margin_vnd = 0
+        reservation.fee_reserved_vnd = 0
         reservation.reserve_price_vnd = price
 
     def _reserve_sell_quantity(
@@ -357,16 +314,12 @@ class CashReservationService:
         available = sellable - position.reserved_quantity
         if quantity > available:
             raise ReservationRejected("SELL order exceeds available unreserved securities.")
-        price = reservation.reserve_price_vnd
-        if price is None or price <= 0:
-            raise ConfigError("SELL fee reservation requires a valid maximum price.")
+        account = self._session.get(SimulationAccount, account_id)
+        if account is None or account.account_type != "CASH":
+            raise ReservationRejected("Only CASH accounts can reserve new orders.")
         position.reserved_quantity += quantity
         reservation.reserved_securities_quantity = quantity
-        reservation.fee_reserved_vnd = policy.fee_vnd(
-            price * quantity,
-            policy.sell_fee_rate,
-            minimum_fee_vnd=policy.minimum_fee_vnd,
-        )
+        reservation.fee_reserved_vnd = 0
 
     def _release_amounts(self, reservation: OrderReservation) -> None:
         if reservation.reserved_cash_vnd or reservation.reserved_margin_vnd:

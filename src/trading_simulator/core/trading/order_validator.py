@@ -23,11 +23,13 @@ class OrderValidator:
     def __init__(
         self, rules: ExchangeRuleEngine, *, market_state: MarketState | None = None,
         source: MarketDataSource = MarketDataSource.FAKE,
+        allow_historical_unconfirmed: bool = False,
     ) -> None:
         self._rules = rules
         self._sessions = SessionEngine(rules)
         self._market_state = market_state
         self._source = source
+        self._allow_historical_unconfirmed = allow_historical_unconfirmed
 
     def validate(
         self,
@@ -52,6 +54,7 @@ class OrderValidator:
         if not self._sessions.allows(
             exchange, security_type, at=at, action=action, order_type=request.order_type.value,
             observed=observed, require_observation=self._market_state is not None,
+            allow_schedule_only=self._source == MarketDataSource.SSI,
         ):
             raise OrderValidationError("The scheduled and observed session does not allow this order.")
         if action == "CANCEL":
@@ -63,10 +66,17 @@ class OrderValidator:
             raise ConfigError(f"EXCHANGE_RULES_UNAVAILABLE: {exchange} on {rule_date}.")
         if self._market_state is not None:
             security_status = self._market_state.security_status(request.symbol)
+        observation = self._market_state.confirmed_price_band(request.symbol) if self._market_state else None
+        historical_unconfirmed = (
+            self._source == MarketDataSource.SQLITE_HISTORICAL
+            and self._allow_historical_unconfirmed and exchange.upper() == "HOSE"
+            and observation is not None and observation.floor is not None and observation.ceiling is not None
+        )
         if not is_security_tradable(
             is_active=security_is_active,
             security_status=security_status,
             rule_value=rules["STATUS"].rule_value,
+            allow_simulated_unconfirmed=self._source == MarketDataSource.SSI or historical_unconfirmed,
         ):
             raise OrderValidationError("Security status does not permit trading.")
         lot_rule = {**rules["LOT"].rule_value, "allow_odd_lot": False}
@@ -76,7 +86,7 @@ class OrderValidator:
             raise OrderValidationError("Limit price violates the active tick-size rule.")
         band_rule = resolve_price_band(
             rules["BAND"].rule_value,
-            self._market_state.confirmed_price_band(request.symbol) if self._market_state else None,
+            observation,
             at=at,
             security_status=security_status,
             allow_configured_limits=self._source == MarketDataSource.FAKE,

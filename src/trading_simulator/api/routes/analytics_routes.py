@@ -1,16 +1,17 @@
 from datetime import UTC, datetime, timedelta
-from dataclasses import asdict
-from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from trading_simulator.data.database.connection import get_db
+from trading_simulator.data.database.models import SimulationAccount, SimulationSession
+from trading_simulator.config.settings import get_settings
+from trading_simulator.finance.policies.policy_manager import PolicyManager
 from trading_simulator.services.analytics_service import (
     AnalyticsScopeError,
     AnalyticsService,
@@ -18,75 +19,14 @@ from trading_simulator.services.analytics_service import (
     AnalyticsVisualizations,
     AllocationMetric,
     AttributionAvailability,
-    BenchmarkReturnMetric,
     DrawdownMetric,
     ReturnMetric,
-    RiskMetricsDTO,
     MetricAvailability,
     VisualizationSeries,
 )
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 DatabaseSession = Annotated[Session, Depends(get_db)]
-
-
-@router.get("/sessions/{session_id}/accounts/{account_id}/explanations/{topic}")
-def explain_simulation_data(
-    session_id: UUID, account_id: UUID, topic: str, session: DatabaseSession,
-    record_id: UUID | None = None, symbol: str | None = Query(default=None, max_length=16),
-    period_start: datetime | None = None, period_end: datetime | None = None,
-) -> dict[str, object]:
-    """Expose the existing read-only engine with session/account/source validation."""
-    from trading_simulator.api.routes.portfolio_routes import _require_scope
-    from trading_simulator.config.settings import ConfigError, get_settings
-    from trading_simulator.core.learning.explanation_engine import ExplanationEngine
-
-    _require_scope(session, session_id, account_id, get_settings())
-    engine = ExplanationEngine(session)
-    if record_id is None and topic in {"order", "execution", "settlement", "snapshot", "risk"}:
-        from sqlalchemy import select
-        from trading_simulator.data.database.models import Order, Execution, SettlementObligation, PortfolioSnapshot, RiskAssessment
-        choices = {
-            "order": (Order, Order.order_id, Order.created_at),
-            "execution": (Execution, Execution.execution_id, Execution.executed_at),
-            "settlement": (SettlementObligation, SettlementObligation.settlement_id, SettlementObligation.created_at),
-            "snapshot": (PortfolioSnapshot, PortfolioSnapshot.snapshot_id, PortfolioSnapshot.snapshot_at),
-            "risk": (RiskAssessment, RiskAssessment.assessment_id, RiskAssessment.assessed_at),
-        }
-        model, identifier, timestamp = choices[topic]
-        statement = select(identifier).where(model.account_id == account_id)
-        if topic == "snapshot":
-            statement = statement.where(PortfolioSnapshot.source == get_settings().market_data_source, PortfolioSnapshot.quality_status != "INVALID")
-        record_id = session.scalar(statement.order_by(timestamp.desc(), identifier.desc()).limit(1))
-        if record_id is None:
-            return {"session_id": str(session_id), "account_id": str(account_id), "items": [], "data_status": "UNAVAILABLE"}
-    try:
-        if topic == "buying-power":
-            rows = (engine.explain_buying_power(session_id, account_id),)
-        elif topic == "position" and symbol:
-            rows = (engine.explain_position(session_id, account_id, symbol.upper()),)
-        elif topic == "analytics":
-            end = period_end or datetime.now(UTC)
-            start = period_start or end - timedelta(days=30)
-            page = AnalyticsService(session).snapshot_history(session_id, account_id, period_start=start, period_end=end, limit=100)
-            rows = engine.explain_analytics(session_id, account_id, page)
-        elif record_id is not None:
-            methods = {
-                "order": engine.explain_order_history, "execution": engine.explain_execution,
-                "settlement": engine.explain_settlement, "snapshot": engine.explain_portfolio_snapshot,
-                "risk": engine.explain_risk_assessment,
-            }
-            if topic not in methods:
-                raise HTTPException(status_code=422, detail="Unsupported explanation topic")
-            result = methods[topic](session_id, account_id, record_id)
-            rows = result if isinstance(result, tuple) else (result,)
-        else:
-            raise HTTPException(status_code=422, detail="A record identifier is required")
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail="Data not found in selected scope") from exc
-    except (ConfigError, ValueError) as exc:
-        raise HTTPException(status_code=409, detail={"status": "UNAVAILABLE", "reason": "EXPLANATION_INPUTS_UNAVAILABLE"}) from exc
-    return {"session_id": str(session_id), "account_id": str(account_id), "items": jsonable_encoder([asdict(row) for row in rows], custom_encoder={Decimal: str})}
 
 
 def _parse_period(value: str | None) -> datetime:
@@ -133,25 +73,7 @@ def _error_response(
             value=None, peak_at=None, trough_at=None,
             status=None, reason=None,
         ),
-        benchmark_return=BenchmarkReturnMetric(
-            index_code="VN-INDEX",
-            source=None,
-            beginning_index=None,
-            beginning_index_at=None,
-            ending_index=None,
-            ending_index_at=None,
-            value=None,
-            status=None,
-            reason=None,
-        ),
         portfolio_return=ReturnMetric(value=None, status=None, reason=None),
-        cumulative_return=ReturnMetric(value=None, status=None, reason=None),
-        excess_return=ReturnMetric(value=None, status=None, reason=None),
-        risk_metrics=RiskMetricsDTO(
-            volatility=ReturnMetric(value=None, status=None, reason=None),
-            annualized_return=ReturnMetric(value=None, status=None, reason=None),
-            calmar_ratio=ReturnMetric(value=None, status=None, reason=None),
-        ),
         visualizations=AnalyticsVisualizations(
             equity_curve=VisualizationSeries(
                 status="UNAVAILABLE", reason="REQUEST_UNAVAILABLE", points=()
@@ -162,25 +84,7 @@ def _error_response(
             asset_allocation=VisualizationSeries(
                 status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
             ),
-            sector_allocation=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
             stock_concentration=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
-            monthly_returns_heatmap=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
-            pnl_distribution=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
-            sector_performance=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
-            benchmark_comparison=VisualizationSeries(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
-            ),
-            trading_cost_breakdown=VisualizationSeries(
                 status="BLOCKED", reason="REQUEST_UNAVAILABLE", points=()
             ),
         ),
@@ -193,19 +97,14 @@ def _error_response(
                     "realized_pnl", "unrealized_pnl", "total_pnl",
                     "number_of_trades", "win_rate", "average_profit",
                     "average_loss", "profit_factor", "payoff_ratio", "expectancy",
-                    "sector_contribution", "sector_win_rate", "sector_return",
-                    "trading_costs", "execution_count", "closed_trade_count",
-                    "incomplete_episode_count", "period_trading_pnl",
-                    "net_investment_pnl", "average_holding_period",
+                    "execution_count", "closed_trade_count",
+                    "incomplete_episode_count", "period_trading_pnl", "average_holding_period",
                 )
             },
             asset_allocation=AllocationMetric(
                 status="BLOCKED", reason="REQUEST_UNAVAILABLE", values={}
             ),
             stock_concentration=AllocationMetric(
-                status="BLOCKED", reason="REQUEST_UNAVAILABLE", values={}
-            ),
-            sector_allocation=AllocationMetric(
                 status="BLOCKED", reason="REQUEST_UNAVAILABLE", values={}
             ),
         ),
@@ -246,6 +145,10 @@ def _error_response(
                 "name": "cursor", "in": "query", "required": False,
                 "schema": {"type": "string"},
             },
+            {
+                "name": "include_execution", "in": "query", "required": False,
+                "schema": {"type": "boolean", "default": True},
+            },
         ]
     },
 )
@@ -255,7 +158,7 @@ def account_performance(
     session: DatabaseSession,
     request: Request,
 ) -> AnalyticsSnapshotPage | JSONResponse:
-    """Return one bounded snapshot page with full-period NAV/benchmark metrics."""
+    """Return one bounded snapshot page with full-period NAV and execution metrics."""
     parsed_start: datetime | None = None
     parsed_end: datetime | None = None
     try:
@@ -271,8 +174,25 @@ def account_performance(
         parsed_end = _parse_period(one("period_end", required=True))
         limit = one("limit", default="500")
         cursor = one("cursor")
+        include_execution = one("include_execution", default="true")
+        if include_execution not in {"true", "false"}:
+            raise ValueError("include_execution must be true or false.")
         if limit is None or not limit.isdecimal():
             raise ValueError("limit must be an integer.")
+        historical = getattr(request.app.state, "historical_adapter", None)
+        selected_source = get_settings().market_data_source
+        scope_date = historical.trading_date if historical is not None else datetime.now(UTC).date()
+        allowed = session.scalar(select(SimulationAccount.account_id).join(
+            SimulationSession, SimulationSession.simulation_session_id == SimulationAccount.simulation_session_id,
+        ).where(
+            SimulationAccount.account_id == account_id, SimulationAccount.simulation_session_id == session_id,
+            PolicyManager.source_session_filter(scope_date, selected_source),
+        ))
+        if allowed is None:
+            raise AnalyticsScopeError("Simulation account not found.")
+        if historical is not None:
+            if parsed_end.utcoffset() is not None:
+                parsed_end = min(parsed_end, historical.now() + timedelta(microseconds=1))
         page = AnalyticsService(session).snapshot_history(
             session_id,
             account_id,
@@ -280,6 +200,7 @@ def account_performance(
             period_end=parsed_end,
             limit=int(limit),
             cursor=cursor,
+            include_execution=include_execution == "true",
         )
         return page
     except AnalyticsScopeError:

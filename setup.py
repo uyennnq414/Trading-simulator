@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 import shutil
 import subprocess
@@ -16,6 +17,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 STANDARD = (3, 12, 10)
 VENV = ROOT / ".venv"
+DEMO_ASSETS = ROOT / "data_sample" / "historical_demo"
+DEMO_ARCHIVES = (
+    "2026-11-04.sqlite", "2026-11-06.sqlite", "2026-11-09.sqlite",
+    "2026-11-11.sqlite", "2026-11-13.sqlite", "2026-11-17.sqlite",
+    "2026-11-17_supplement_demo.sqlite",
+    # Official VN30 constituents (verified, effective 2025-11-26..2026-11-26) and
+    # the 27/11 index/flag observations.
+    "2026-11-27_supplement.sqlite",
+)
 
 
 def run(command: list[str], *, cwd: Path = ROOT, check: bool = True) -> subprocess.CompletedProcess:
@@ -133,6 +143,32 @@ def ensure_env_file() -> None:
     print("Đã tạo .env từ .env.example; điền credential riêng trên máy này.")
 
 
+def install_historical_demo() -> bool:
+    """Extract the bundled read-only market archives without replacing local files."""
+    archives = [(DEMO_ASSETS / (name + ".gz"), name) for name in DEMO_ARCHIVES]
+    bundled = [path for path, _ in archives if path.is_file()]
+    if not bundled:
+        return False
+    if len(bundled) != len(archives):
+        raise RuntimeError("Bộ dữ liệu lịch sử đi kèm thiếu file. Hãy giải nén lại ZIP đầy đủ.")
+    directory = ROOT / "data" / "market_data"
+    directory.mkdir(parents=True, exist_ok=True)
+    for archive, name in archives:
+        destination = directory / name
+        if destination.exists():
+            continue
+        with tempfile.TemporaryDirectory(prefix="demo-import-", dir=directory) as temporary:
+            prepared = Path(temporary) / name
+            with gzip.open(archive, "rb") as source, prepared.open("xb") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+            try:
+                os.link(prepared, destination)
+            except FileExistsError:
+                pass
+    print("Dữ liệu thị trường cho sáu ngày demo đã sẵn sàng.")
+    return True
+
+
 def install_dependencies(python: Path) -> None:
     metadata_path = ROOT / "pyproject.toml"
     lock_path = ROOT / "requirements-ssi.lock"
@@ -177,6 +213,7 @@ def main() -> int:
     print(f"Project Python: {'.'.join(map(str, version))} (chuẩn 3.12.10+ trong nhánh 3.12).")
     ensure_env_file()
     install_dependencies(python)
+    historical_demo = install_historical_demo()
 
     database = ROOT / "data" / "trading_simulator.db"
     if args.initialize_database and not database.exists():
@@ -200,14 +237,29 @@ def main() -> int:
             raise RuntimeError("Business seed không hoàn tất; database không được migrate bởi bước seed.")
         else:
             print("Business seed insert-only đã hoàn tất; cấu hình/lịch sử hiện có được giữ nguyên.")
+        if historical_demo:
+            result = subprocess.run(
+                [str(python), "-B", "-m", "trading_simulator.data.ingestion.business_config_seed", "--historical-demo"],
+                cwd=ROOT,
+                check=False,
+            )
+            if result.returncode == 2:
+                print("Lịch demo còn ngày chưa có cấu hình; dữ liệu hiện hữu đã được giữ.")
+            elif result.returncode != 0:
+                raise RuntimeError("Seed cấu hình demo chưa hoàn tất. Kiểm tra revision hoặc dữ liệu đi kèm.")
     else:
         print("Bỏ qua seed vì chưa có database.")
 
-    print("Setup hoàn tất. Chạy python start.py để mở API và Streamlit.")
+    if historical_demo:
+        print('Mở demo: python start.py --source SQLITE_HISTORICAL --historical-at "2026-11-13T09:00:00+07:00" --confirm-switch')
+    else:
+        print("Setup hoàn tất. Chạy python start.py để mở API và Streamlit.")
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:

@@ -10,6 +10,7 @@ class Exchange(StrEnum):
 class MarketDataSource(StrEnum):
     SSI = "SSI"
     FAKE = "FAKE"
+    SQLITE_HISTORICAL = "SQLITE_HISTORICAL"
 
 
 class OrderSide(StrEnum):

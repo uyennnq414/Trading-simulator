@@ -1,4 +1,5 @@
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime
 from uuid import UUID
 
 from trading_simulator.config.constants import MarketDataSource
@@ -180,6 +181,7 @@ class TradingTerminal:
             limit_price=limit_price,
             retain_priority=retain_priority,
             idempotency_key=idempotency_key,
+            at=at,
         )
 
     def cancel_order(
@@ -226,6 +228,8 @@ class TradingTerminal:
         band_rule: dict[str, object],
         matching_until: datetime | None = None,
         lot_size: int = 1,
+        ssi_book_eligible: Callable[[datetime], bool] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> list[Execution]:
         async def match_once() -> list[Execution]:
             return await self._matcher.match(
@@ -239,6 +243,8 @@ class TradingTerminal:
                 band_rule=band_rule,
                 matching_until=matching_until,
                 lot_size=lot_size,
+                ssi_book_eligible=ssi_book_eligible,
+                clock=clock,
             )
 
         return await execution_recorder.run_transaction(match_once)

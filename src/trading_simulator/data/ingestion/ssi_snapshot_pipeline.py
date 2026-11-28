@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -12,14 +12,15 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from trading_simulator.config.constants import MarketDataSource
+from trading_simulator.config.constants import MarketDataSource, OrderSide
 from trading_simulator.config.settings import ConfigError
 from trading_simulator.core.market.liquidity_pool import (
     SharedMarketLiquidityPool,
     SnapshotLevel,
     SSIMarketSnapshot,
 )
-from trading_simulator.data.database.models import Security
+from trading_simulator.data.database.models import ScopedMarketSnapshotState, Security
+from trading_simulator.data.repositories.liquidity_repository import LiquidityRepository
 from trading_simulator.data.repositories.market_snapshot_reconciliation_repository import (
     MarketSnapshotReconciliationRepository,
 )
@@ -44,7 +45,7 @@ class SnapshotIngestionResult:
 
 
 class SSISnapshotPipeline:
-    """Validate, audit, order, and publish canonical SSI full-book snapshots."""
+    """Validate, audit, order, and publish verified SSI depth."""
 
     _SYMBOL_PATTERN = re.compile(r"^[A-Z0-9._-]{1,16}$")
 
@@ -56,6 +57,8 @@ class SSISnapshotPipeline:
         max_age: timedelta,
         clock=lambda: datetime.now(UTC),
         after_commit: Callable[[SSIMarketSnapshot], Awaitable[object]] | None = None,
+        on_reconciliation: Callable[[str], None] | None = None,
+        may_admit: Callable[[], bool] | None = None,
     ) -> None:
         if liquidity_pool.source != MarketDataSource.SSI:
             raise ConfigError("SSI snapshot ingestion requires an SSI-only liquidity pool.")
@@ -66,11 +69,13 @@ class SSISnapshotPipeline:
         if max_age <= timedelta(0):
             raise ValueError("Snapshot freshness limit must be positive.")
         self._session = session
-        self._repository = MarketSnapshotReconciliationRepository(session)
+        self._repository = MarketSnapshotReconciliationRepository(session, liquidity_pool.simulation_session_id)
         self._liquidity_pool = liquidity_pool
         self._max_age = max_age
         self._clock = clock
         self._after_commit = after_commit
+        self._on_reconciliation = on_reconciliation
+        self._may_admit = may_admit
 
     async def consume(
         self, messages: AsyncIterator[object]
@@ -113,6 +118,18 @@ class SSISnapshotPipeline:
             )
             if status != SnapshotStatus.VALIDATED or parsed is None:
                 return self._result(audit, status)
+            if self._may_admit is not None and not self._may_admit():
+                audit.status = SnapshotStatus.QUARANTINED.value
+                audit.reason = "SSI connection or execution mode changed before admission."
+                return self._result(audit, SnapshotStatus.QUARANTINED)
+
+            scope_id = self._liquidity_pool.simulation_session_id
+            if scope_id is not None and LiquidityRepository(
+                self._session, scope_id, MarketDataSource.SSI,
+            ).has_legacy_consumption(parsed.symbol):
+                audit.status = SnapshotStatus.QUARANTINED.value
+                audit.reason = "The session has legacy consumption without a scoped liquidity budget."
+                return self._result(audit, SnapshotStatus.QUARANTINED)
 
             state = self._repository.lock_state(
                 MarketDataSource.SSI.value, parsed.symbol.upper()
@@ -130,12 +147,37 @@ class SSISnapshotPipeline:
                 self._session.flush()
                 return self._result(audit, SnapshotStatus.STALE)
 
+            previous_at = self._repository.validated_observed_at(
+                MarketDataSource.SSI.value, state.last_fingerprint,
+            )
+            if previous_at is not None and parsed.observed_at < previous_at:
+                audit.status = SnapshotStatus.STALE.value
+                audit.reason = "Source timestamp precedes the last validated depth."
+                self._session.flush()
+                return self._result(audit, SnapshotStatus.STALE)
+
+            previous_depth = None
+            if parsed.semantics == "VISIBLE_DEPTH":
+                previous_depth = {}
+                if state.last_fingerprint:
+                    previous = self._repository.validated_depth(MarketDataSource.SSI.value, state.last_fingerprint)
+                    if previous is None:
+                        audit.status = SnapshotStatus.QUARANTINED.value
+                        audit.reason = "The previous accepted depth is unavailable."
+                        return self._result(audit, SnapshotStatus.QUARANTINED)
+                    previous_depth = {
+                        (side.value, level["price"]): level["quantity"]
+                        for side, column in ((OrderSide.BUY, "bids"), (OrderSide.SELL, "asks"))
+                        for level in previous.get(column, ())
+                    }
             needs_reconciliation = await self._liquidity_pool.apply_validated_ssi_snapshot(
-                parsed, fingerprint
+                parsed, fingerprint, previous_depth=previous_depth,
             )
             state.last_sequence = parsed.sequence
             state.last_fingerprint = fingerprint
             state.updated_at = self._clock()
+            if isinstance(state, ScopedMarketSnapshotState):
+                state.last_observed_at = parsed.observed_at
             audit.reason = (
                 "One or more levels were held for reconciliation because the new quantity "
                 "is below reserved plus consumed quantity."
@@ -153,9 +195,11 @@ class SSISnapshotPipeline:
         if (
             self._after_commit is not None
             and result.status == SnapshotStatus.VALIDATED
-            and not result.needs_reconciliation
+            and (not result.needs_reconciliation or parsed.semantics == "VISIBLE_DEPTH")
         ):
-            await self._after_commit(parsed)
+            await self._after_commit(replace(parsed, fingerprint=fingerprint))
+        elif result.needs_reconciliation and self._on_reconciliation is not None:
+            self._on_reconciliation(parsed.symbol)
         return result
 
     def _parse(
@@ -241,23 +285,29 @@ class SSISnapshotPipeline:
                 "SSI message has no verified sequence watermark; ordering cannot be established.",
                 fields,
             )
-        if semantics is None or semantics.upper() != "FULL_BOOK":
+        if semantics is None or semantics.upper() not in {"FULL_BOOK", "VISIBLE_DEPTH"}:
             return (
                 None,
                 SnapshotStatus.QUARANTINED,
-                "SSI message has no verified full-book semantics; no liquidity is admitted.",
+                "SSI message has no verified current-depth semantics.",
                 fields,
             )
+
+        if semantics.upper() == "VISIBLE_DEPTH" and (
+            payload.get("price_unit") != "VND" or payload.get("quantity_unit") != "SHARES"
+            or not isinstance(source_event_id, str) or not source_event_id.strip()
+        ):
+            return None, SnapshotStatus.QUARANTINED, "Visible depth requires confirmed units and identity.", fields
 
         return (
             SSIMarketSnapshot(
                 symbol=symbol,
                 observed_at=observed_at,
-                bids=bids,
-                asks=asks,
+                bids=tuple(sorted(bids, key=lambda level: level.price, reverse=True)),
+                asks=tuple(sorted(asks, key=lambda level: level.price)),
                 source_event_id=source_event_id,
                 sequence=sequence,
-                semantics="FULL_BOOK",
+                semantics=semantics.upper(),
             ),
             SnapshotStatus.VALIDATED,
             None,

@@ -4,15 +4,12 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from trading_simulator.config.settings import ConfigError
-from trading_simulator.core.portfolio.portfolio_valuation import PortfolioValuator
-from trading_simulator.core.risk.margin_manager import MarginManager
 from trading_simulator.data.database.models import (
     CashBalance,
     SimulationAccount,
     SimulationSession,
 )
 from trading_simulator.data.repositories.buying_power_repository import BuyingPowerRepository
-from trading_simulator.finance.policies.policy_manager import PolicyManager
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +20,7 @@ class BuyingPower:
 
 
 class BuyingPowerManager:
-    """Expose available cash and configured collateral capacity for an account."""
+    """Expose available cash for an account."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -43,29 +40,10 @@ class BuyingPowerManager:
         available_cash = (
             balance.balance_vnd - balance.reserved_vnd - balance.order_reserved_vnd
         )
-        available_margin = 0
-        if account.account_type == "MARGIN":
-            policy = PolicyManager(self._session).get_policy(
-                simulation_session.profile_id or "DEFAULT"
-            )
-            marked = PortfolioValuator(self._session).marked_positions(account_id, policy)
-            collateral = MarginManager.eligible_collateral(
-                cash_vnd=balance.balance_vnd,
-                positions=marked,
-                policy=policy,
-            )
-            maximum_debt = MarginManager.maximum_debt_vnd(collateral, policy)
-            available_margin = max(
-                0,
-                maximum_debt
-                - balance.margin_debt_vnd
-                - balance.reserved_margin_vnd
-                - balance.order_reserved_margin_vnd,
-            )
         return BuyingPower(
             available_cash_vnd=available_cash,
-            available_margin_vnd=available_margin,
-            total_vnd=available_cash + available_margin,
+            available_margin_vnd=0,
+            total_vnd=available_cash,
         )
 
     def reserve_cash(self, account_id: UUID, amount_vnd: int) -> bool:

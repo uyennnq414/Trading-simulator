@@ -1,6 +1,6 @@
 """Render Analytics API values and visualization points without recalculating metrics."""
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -11,7 +11,6 @@ import streamlit as st
 from trading_simulator.app.frontend_common import (
     ApiResponse,
     BackendClient,
-    business_today,
     date_period_params,
     format_fraction_percent,
     format_vi_decimal,
@@ -30,30 +29,31 @@ from trading_simulator.app.frontend_common import (
 def render() -> None:
     client: BackendClient = st.session_state["_frontend_api_client"]
     render_page_intro(
-        "Analytics",
-        "Theo dõi hiệu suất, rủi ro và phân bổ danh mục theo dữ liệu của phiên mô phỏng.",
+        "Execution Analytics",
+        "Hiệu quả thực thi lệnh, lãi/lỗ, lợi suất và rủi ro của phiên mô phỏng.",
     )
     _, session_id, account_id, _ = selected_scope()
     if not parse_uuid(session_id) or not parse_uuid(account_id):
         render_unavailable("Chọn session/account hợp lệ ở sidebar.")
-        _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, {})
-        _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, {})
-        _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, {})
-        _section("an_costs", "Chi phí giao dịch", "list", _render_costs, {})
-        _section("an_charts", "Biểu đồ", "chart", _render_charts, {})
+        _section("an_returns", "Hiệu suất danh mục", "analytics", _render_return_metrics, {})
+        _section("an_pnl", "Lãi/lỗ và chất lượng giao dịch", "coins", _render_pnl_and_trades, {})
+        _section("an_attr", "Tỷ trọng tài sản", "pie", _render_attribution, {})
+        _section("an_charts", "Biểu đồ phân tích", "chart", _render_charts, {})
         return
 
-    today = business_today()
+    from trading_simulator.app.pages.portfolio import simulation_day_window
+
+    default_start, default_end = simulation_day_window()
     toolbar = card("an_toolbar")
     first, second, load_col, next_col = toolbar.columns([1, 1, 0.8, 0.8], vertical_alignment="bottom")
     start_date = first.date_input(
         "Từ ngày",
-        value=st.session_state.get("analytics_start_date", today - timedelta(days=90)),
+        value=st.session_state.get("analytics_start_date", default_start),
         key="analytics_start_date",
     )
     end_date = second.date_input(
         "Đến ngày",
-        value=st.session_state.get("analytics_end_date", today),
+        value=st.session_state.get("analytics_end_date", default_end),
         key="analytics_end_date",
     )
 
@@ -84,11 +84,10 @@ def render() -> None:
         return
     if not result.ok:
         render_api_response_error(result, title="Analytics")
-        _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, {})
-        _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, {})
-        _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, {})
-        _section("an_costs", "Chi phí giao dịch", "list", _render_costs, {})
-        _section("an_charts", "Biểu đồ", "chart", _render_charts, {})
+        _section("an_returns", "Hiệu suất danh mục", "analytics", _render_return_metrics, {})
+        _section("an_pnl", "Lãi/lỗ và chất lượng giao dịch", "coins", _render_pnl_and_trades, {})
+        _section("an_attr", "Tỷ trọng tài sản", "pie", _render_attribution, {})
+        _section("an_charts", "Biểu đồ phân tích", "chart", _render_charts, {})
         return
     if not isinstance(result.data, dict):
         render_unavailable("Analytics API response không đúng schema.")
@@ -96,21 +95,21 @@ def render() -> None:
 
     data = result.data
     st.caption(
-        f"Trạng thái dữ liệu: {'Đã có dữ liệu' if data.get('data_status') == 'AVAILABLE' else 'Chưa có dữ liệu'} · "
-        f"{data.get('snapshot_count', 0)} snapshots toàn khoảng · "
-        f"response tải lúc {vi_timestamp(st.session_state.get('analytics_fetched_at'))}"
+        f"Trạng thái dữ liệu: {'Đã có dữ liệu' if data.get('data_status') == 'READY' else 'Chưa có dữ liệu'} · "
+        f"{data.get('snapshot_count', 0)} mốc NAV trong kỳ · "
+        f"cập nhật lúc {vi_timestamp(st.session_state.get('analytics_fetched_at'))}"
     )
-    issues = data.get("data_issues") or []
+    issues = [item for item in (data.get("data_issues") or []) if item not in {"STALE_NOT_EVALUATED", "TIME_GAPS_NOT_EVALUATED"}]
     if issues:
         st.warning("Một phần dữ liệu chưa đủ điều kiện để tính toán.")
 
-    _section("an_returns", "Lợi suất và rủi ro", "analytics", _render_return_metrics, data)
+    _section("an_returns", "Hiệu suất danh mục", "analytics", _render_return_metrics, data)
+    _section("an_exec", "Thống kê lệnh và khớp", "list", _render_execution_metrics, data.get("execution_metrics") or {})
     attribution = data.get("attribution") or {}
-    _section("an_pnl", "Lãi/lỗ và thống kê giao dịch", "coins", _render_pnl_and_trades, attribution)
-    _section("an_attr", "Phân bổ và đóng góp theo ngành", "pie", _render_attribution, attribution)
-    _section("an_costs", "Chi phí giao dịch", "list", _render_costs, attribution)
-    _section("an_charts", "Biểu đồ", "chart", _render_charts, data.get("visualizations") or {})
-    _section("an_snapshots", "Trang NAV snapshot", "clock", _render_snapshot_page, data)
+    _section("an_pnl", "Lãi/lỗ và chất lượng giao dịch", "coins", _render_pnl_and_trades, attribution)
+    _section("an_attr", "Tỷ trọng tài sản", "pie", _render_attribution, attribution)
+    _section("an_charts", "Biểu đồ phân tích", "chart", _render_charts, data.get("visualizations") or {})
+    _section("an_snap", "Các mốc NAV trong kỳ", "clock", _render_snapshot_page, data)
 
 
 def _section(key: str, title: str, icon_name: str, renderer, *args) -> None:
@@ -141,6 +140,9 @@ def _load_page(
         return
     if cursor:
         params["cursor"] = cursor
+        previous = st.session_state.get("analytics_result")
+        if isinstance(previous, ApiResponse) and previous.ok and isinstance(previous.data, dict):
+            params["period_end"] = previous.data["period_end"]
     result = client.get(
         f"/analytics/sessions/{session_id}/accounts/{account_id}/performance",
         params=params,
@@ -161,58 +163,73 @@ def _load_page(
 
 
 def _render_return_metrics(data: dict[str, Any]) -> None:
-    portfolio_return = data.get("portfolio_return") or {}
-    cumulative = data.get("cumulative_return") or {}
-    benchmark = data.get("benchmark_return") or {}
-    excess = data.get("excess_return") or {}
-    nav_change = _metric(
-        data.get("nav_change_status"),
-        data.get("nav_change_vnd"),
-        data.get("nav_change_unavailable_reason"),
+    fields = (
+        ("Portfolio Return", data.get("portfolio_return"), "fraction"),
+        ("NAV Change", _metric(data.get("nav_change_status"), data.get("nav_change_vnd"), None), "vnd"),
+        ("Maximum Drawdown", data.get("maximum_drawdown_rate"), "fraction"),
+        ("Drawdown VND", data.get("maximum_drawdown_vnd"), "vnd"),
     )
-    drawdown_vnd = data.get("maximum_drawdown_vnd") or {}
-    drawdown_rate = data.get("maximum_drawdown_rate") or {}
-    risk = data.get("risk_metrics") or {}
-    groups = [
-        (
-            ("Portfolio Return", portfolio_return, "fraction"),
-            ("NAV Change", nav_change, "vnd"),
-            ("Cumulative Return", cumulative, "fraction"),
-            ("Annualized Return", risk.get("annualized_return", {}), "fraction"),
-        ),
-        (
-            ("Benchmark Return", benchmark, "fraction"),
-            ("Excess Return", excess, "fraction"),
-            ("Maximum Drawdown", drawdown_vnd, "vnd"),
-            ("Maximum Drawdown Rate", drawdown_rate, "fraction"),
-        ),
-        (
-            ("Volatility", risk.get("volatility", {}), "fraction"),
-            ("Calmar Ratio", risk.get("calmar_ratio", {}), "decimal"),
-        ),
-    ]
-    for group in groups:
-        columns = st.columns(len(group))
-        for column, (label, metric, kind) in zip(columns, group, strict=True):
-            value, status, reason = _metric_parts(metric)
-            displayed = _format_metric(value, kind) if status == "AVAILABLE" else "—"
-            with column:
-                st.metric(label, displayed, help="Giá trị được cập nhật theo dữ liệu danh mục.")
-                if status != "AVAILABLE":
-                    st.caption("Tính năng tạm thời chưa khả dụng." if status == "BLOCKED" else "Chưa có dữ liệu.")
+    for column, (label, value, kind) in zip(st.columns(4), fields, strict=True):
+        _metric_card(column, label, value, kind)
+
+
+def _render_execution_metrics(data: dict[str, Any]) -> None:
+    fields = (
+        ("Đã gửi", "total_order_count", format_vi_integer),
+        ("Đã tiếp nhận", "accepted_count", format_vi_integer),
+        ("Bị từ chối", "rejected_count", format_vi_integer),
+        ("Tỷ lệ từ chối", "rejection_rate", format_fraction_percent),
+        ("Khớp đủ", "filled_count", format_vi_integer),
+        ("Khớp một phần", "partially_filled_count", format_vi_integer),
+        ("Chưa khớp", "unfilled_count", format_vi_integer),
+        ("Đã hủy", "cancelled_count", format_vi_integer),
+        ("Số lượt khớp", "execution_count", format_vi_integer),
+        ("Fill Rate", "fill_rate", format_fraction_percent),
+        ("Giá khớp bình quân (VND)", "average_fill_price_vnd", format_vi_decimal),
+        ("Slippage (VND)", "slippage_vnd", format_vi_integer),
+        ("Slippage (bps)", "slippage_bps", lambda value: format_vi_decimal(Decimal(str(value)).quantize(Decimal("0.01")).normalize()) if value is not None else "—"),
+        ("Khớp đầu tiên (ms)", "first_fill_ms", format_vi_decimal),
+        ("Khớp trung bình (ms)", "average_fill_ms", format_vi_decimal),
+        ("Khớp đủ (ms)", "full_fill_ms", format_vi_decimal),
+    )
+    columns = st.columns(4)
+    for index, (label, key, formatter) in enumerate(fields):
+        columns[index % 4].metric(label, formatter(data.get(key)))
+    statuses = data.get("statuses") or {}
+    labels = {"PENDING": "Chờ khớp", "PARTIALLY_FILLED": "Khớp một phần", "FILLED": "Khớp đủ",
+              "CANCELED": "Đã hủy", "REJECTED": "Bị từ chối", "EXPIRED": "Hết hạn"}
+    if data.get("fill_rate_reason"):
+        st.caption("Chưa đủ lịch sử khối lượng để tính Fill Rate.")
+    if statuses:
+        st.caption(" · ".join(f"{label}: {statuses.get(key, 0)}" for key, label in labels.items()))
+        st.caption(f"Lệnh có mốc so sánh: {data['orders_with_reference']} · thiếu mốc: {data['orders_without_reference']}.")
+        st.caption("Lệnh bị từ chối được tính khi tài khoản hợp lệ và yêu cầu qua kiểm tra nghiệp vụ.")
+    if data.get("orders"):
+        st.dataframe(pd.DataFrame([{
+            "Mã": row["symbol"], "Lệnh": row["order_id"][:8], "Trạng thái": labels.get(row["status"], "Chưa xác nhận"),
+            "Đã khớp": format_vi_integer(row["filled_quantity"]),
+            "Khớp đầu (ms)": format_vi_decimal(row["first_fill_ms"]),
+            "Khớp trung bình (ms)": format_vi_decimal(row["average_fill_ms"]),
+            "Khớp đủ (ms)": format_vi_decimal(row["full_fill_ms"]),
+            "Giá khớp bình quân": format_vi_decimal(row["average_fill_price_vnd"]),
+            "Slippage (VND)": format_vi_integer(row["slippage_vnd"]),
+            "Slippage (bps)": format_vi_decimal(row["slippage_bps"]),
+        } for row in data["orders"]]), hide_index=True, use_container_width=True)
 
 
 def _render_pnl_and_trades(attribution: dict[str, Any]) -> None:
     pnl_fields = (
-        ("Realized P&L", "realized_pnl", "vnd"),
-        ("Unrealized P&L", "unrealized_pnl", "vnd"),
-        ("Period Trading P&L", "period_trading_pnl", "vnd"),
-        ("Total P&L", "total_pnl", "vnd"),
-        ("Net Investment P&L", "net_investment_pnl", "vnd"),
+        ("Lãi/lỗ đã thực hiện", "realized_pnl", "vnd"),
+        ("Lãi/lỗ chưa thực hiện (cuối kỳ)", "unrealized_pnl", "vnd"),
+        ("Tổng P&L trong kỳ", "total_pnl", "vnd"),
     )
     columns = st.columns(len(pnl_fields))
     for column, (label, key, kind) in zip(columns, pnl_fields, strict=True):
         _metric_card(column, label, attribution.get(key), kind)
+    st.caption(
+        "Tổng P&L trong kỳ = Lãi/lỗ đã thực hiện trong kỳ + (Lãi/lỗ chưa thực hiện cuối kỳ − đầu kỳ), "
+        "tính giữa mốc NAV đầu và cuối của khoảng ngày đã chọn."
+    )
 
     trade_fields = (
         ("Execution Count", "execution_count", "count"),
@@ -231,56 +248,9 @@ def _render_pnl_and_trades(attribution: dict[str, Any]) -> None:
         _metric_card(columns[index % len(columns)], label, attribution.get(key), kind)
 
 
-def _render_costs(attribution: dict[str, Any]) -> None:
-    metric = attribution.get("trading_costs") or {}
-    value, status, reason = _metric_parts(metric)
-    if status != "AVAILABLE":
-        render_unavailable(f"Trading Cost Breakdown · {status} · {reason or 'API chưa trả chi phí'}", blocked=status == "BLOCKED")
-        return
-    details = metric.get("details") or {}
-    if isinstance(details, dict) and details:
-        rows = [
-            {"Loại chi phí": category, "Giá trị (VND)": format_vi_integer(amount)}
-            for category, amount in details.items()
-        ]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-    st.caption(f"Tổng chi phí: {format_vi_integer(value, suffix=' VND')} · phát sinh trong khoảng thời gian đã chọn.")
-
-
 def _render_attribution(attribution: dict[str, Any]) -> None:
-    for label, key in (
-        ("Sector Contribution", "sector_contribution"),
-        ("Sector Win Rate", "sector_win_rate"),
-    ):
-        metric = attribution.get(key)
-        st.markdown(f"**{label}**")
-        if not isinstance(metric, dict):
-            render_unavailable("Metric không có trong response.")
-        elif metric.get("status") != "AVAILABLE":
-            render_unavailable(
-                f"{metric.get('status', 'UNAVAILABLE')} · {metric.get('reason') or 'Không có lý do từ API'}",
-                blocked=metric.get("status") == "BLOCKED",
-            )
-        elif isinstance(metric.get("values"), dict) and metric["values"]:
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {"Ngành": name, "Giá trị (API)": format_fraction_percent(value)}
-                        for name, value in metric["values"].items()
-                    ]
-                ),
-                hide_index=True,
-                use_container_width=True,
-            )
-        else:
-            _metric_card(st.columns(1)[0], label, metric, "fraction")
-
-    st.markdown("**Sector Return**")
-    _metric_card(st.columns(1)[0], "Sector Return", attribution.get("sector_return"), "fraction")
-
     allocations = (
         ("Asset Allocation", "asset_allocation"),
-        ("Sector Allocation", "sector_allocation"),
         ("Stock Concentration", "stock_concentration"),
     )
     for label, key in allocations:
@@ -300,7 +270,7 @@ def _render_attribution(attribution: dict[str, Any]) -> None:
             render_unavailable("API chưa trả allocation values.")
             continue
         rows = [
-            {"Nhóm": name, "Tỷ trọng (API)": format_fraction_percent(value)}
+            {"Nhóm": name, "Tỷ trọng": format_fraction_percent(value)}
             for name, value in values.items()
         ]
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
@@ -312,13 +282,7 @@ def _render_charts(visualizations: dict[str, Any]) -> None:
         ("Equity Curve", "equity_curve", "line"),
         ("Drawdown Chart", "drawdown_chart", "drawdown"),
         ("Asset Allocation", "asset_allocation", "allocation"),
-        ("Sector Allocation", "sector_allocation", "allocation"),
         ("Stock Concentration", "stock_concentration", "allocation"),
-        ("Monthly Returns Heatmap", "monthly_returns_heatmap", "heatmap"),
-        ("P&L Distribution", "pnl_distribution", "distribution"),
-        ("Sector Performance", "sector_performance", "sector"),
-        ("Benchmark Comparison", "benchmark_comparison", "benchmark"),
-        ("Trading Cost Breakdown", "trading_cost_breakdown", "costs"),
     )
     for start in range(0, len(chart_definitions), 2):
         columns = st.columns(2)
@@ -326,8 +290,8 @@ def _render_charts(visualizations: dict[str, Any]) -> None:
             columns, chart_definitions[start : start + 2], strict=False
         ):
             with column:
-                with card(f"an_chart_{key}"):
-                    st.markdown(f"<div class='ts-subtitle'>{title}</div>", unsafe_allow_html=True)
+                with st.container(border=True):
+                    st.markdown(f"**{title}**")
                     _render_chart(title, visualizations.get(key), chart_type)
 
 
@@ -381,85 +345,6 @@ def _render_chart(title: str, series: object, chart_type: str) -> None:
         st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
         return
 
-    if chart_type == "heatmap":
-        _render_heatmap(rows)
-        return
-
-    if chart_type == "distribution":
-        categories = [
-            f"{format_vi_decimal(row.get('bin_start'))} – {format_vi_decimal(row.get('bin_end'))}"
-            for row in rows
-        ]
-        counts = [row.get("count") for row in rows]
-        figure = go.Figure(go.Bar(x=categories, y=counts, marker_color="#65b6df"))
-        figure.update_layout(height=285, margin={"l": 5, "r": 5, "t": 5, "b": 65}, showlegend=False)
-        figure.update_xaxes(tickangle=-35)
-        st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
-        return
-
-    if chart_type == "sector":
-        x_key, y_key = "sector", "contribution"
-    elif chart_type == "benchmark":
-        x_key, y_key = "x", "index"
-    else:
-        x_key, y_key = "category", "cost_vnd"
-    if any(row.get(x_key) is None or row.get(y_key) is None for row in rows):
-        render_unavailable("API chart points không đầy đủ.")
-        return
-    figure = go.Figure(
-        go.Bar(
-            x=[row.get(x_key) for row in rows],
-            y=[_chart_number(row.get(y_key)) for row in rows],
-            marker_color="#43b994" if chart_type == "sector" else "#65b6df",
-        )
-    )
-    figure.update_layout(height=285, margin={"l": 5, "r": 5, "t": 5, "b": 40}, showlegend=False)
-    st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
-
-
-def _render_heatmap(rows: list[dict[str, Any]]) -> None:
-    years = sorted({int(row["year"]) for row in rows if row.get("year") is not None})
-    months = list(range(1, 13))
-    if not years:
-        render_unavailable("Heatmap không có năm để hiển thị.")
-        return
-    by_month = {
-        (int(row["year"]), int(row["month"])): row
-        for row in rows
-        if row.get("year") is not None and row.get("month") is not None
-    }
-    values: list[list[float | None]] = []
-    custom: list[list[list[str]]] = []
-    for year in years:
-        year_values: list[float | None] = []
-        year_custom: list[list[str]] = []
-        for month in months:
-            point = by_month.get((year, month))
-            number = _chart_number(point.get("return")) if point else None
-            year_values.append(number)
-            year_custom.append(
-                [
-                    "Đã có dữ liệu" if (point or {}).get("status") == "AVAILABLE" else "Chưa có dữ liệu",
-                    "",
-                ]
-            )
-        values.append(year_values)
-        custom.append(year_custom)
-    figure = go.Figure(
-        go.Heatmap(
-            x=[str(month) for month in months],
-            y=[str(year) for year in years],
-            z=values,
-            customdata=custom,
-            colorscale="Mint",
-            hovertemplate="Năm %{y} · tháng %{x}<br>Return API: %{z}<br>%{customdata[0]} %{customdata[1]}<extra></extra>",
-            connectgaps=False,
-        )
-    )
-    figure.update_layout(height=250, margin={"l": 5, "r": 5, "t": 5, "b": 5})
-    st.plotly_chart(figure, use_container_width=True, config={"displayModeBar": False})
-
-
 def _render_snapshot_page(data: dict[str, Any]) -> None:
     snapshots = data.get("snapshots") or []
     if not isinstance(snapshots, list) or not snapshots:
@@ -481,7 +366,7 @@ def _render_snapshot_page(data: dict[str, Any]) -> None:
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
     if data.get("next_cursor"):
-        st.caption("Metric được backend tính theo toàn khoảng; cursor chỉ phân trang snapshot response.")
+        st.caption("Các chỉ tiêu bao quát toàn bộ kỳ đang xem.")
 
 
 def _metric_card(column, label: str, metric: object, kind: str) -> None:

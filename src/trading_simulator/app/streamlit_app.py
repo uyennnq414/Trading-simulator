@@ -13,8 +13,6 @@ from trading_simulator.app.pages import (
     analytics,
     market_watch,
     portfolio,
-    trading_terminal,
-    user_guide,
 )
 
 
@@ -34,19 +32,11 @@ page_groups = {
                 url_path="market-watch",
                 default=True,
             ),
-            st.Page(
-                trading_terminal.render,
-                title="Trading Terminal",
-                icon=":material/swap_horiz:",
-                url_path="trading-terminal",
-            ),
             st.Page(portfolio.render, title="Portfolio", icon=":material/account_balance_wallet:", url_path="portfolio"),
-            st.Page(analytics.render, title="Analytics", icon=":material/monitoring:", url_path="analytics"),
-            st.Page(user_guide.render, title="Learning", icon=":material/menu_book:", url_path="user-guide"),
+            st.Page(analytics.render, title="Execution Analytics", icon=":material/monitoring:", url_path="analytics"),
         ]
     }
 navigation = st.navigation(page_groups, position="hidden")
-st.session_state["_frontend_pages"] = page_groups["MÔ PHỎNG"]
 
 attach_styles()
 client = api_client()
@@ -55,8 +45,8 @@ previous_page = st.session_state.get("frontend_previous_page")
 if navigation.title == "Market Watch" and previous_page != navigation.title:
     st.session_state.pop("market_current_index_attempt", None)
 st.session_state["frontend_previous_page"] = navigation.title
-auto_load_active_session(client)
 try:
+    auto_load_active_session(client)
     render_sidebar(client, pages=page_groups["MÔ PHỎNG"])
     render_topbar(navigation.title, client)
     navigation.run()
