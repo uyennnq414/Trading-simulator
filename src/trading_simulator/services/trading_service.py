@@ -57,6 +57,23 @@ class TradingService:
             clock=clock,
         )
 
+    async def execute_auction(
+        self,
+        allocations: list[tuple[UUID, int]],
+        *,
+        price: int,
+        liquidity: SharedMarketLiquidityPool,
+        tick_rule: dict[str, object],
+        band_rule: dict[str, object],
+        lot_size: int,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> list[Execution]:
+        """Historical ATO/ATC fills with the same OMS, liquidity, execution and ledger path as matching."""
+        return await self._terminal.execute_allocations(
+            allocations, price=price, liquidity=liquidity, execution_recorder=self._recorder,
+            tick_rule=tick_rule, band_rule=band_rule, lot_size=lot_size, clock=clock,
+        )
+
     def settle_due(self, *, as_of: date, page_size: int = 100) -> int:
         """Settle an indexed, bounded batch using the shared ledger posting service."""
         return self._settlement.settle_due(as_of=as_of, page_size=page_size)

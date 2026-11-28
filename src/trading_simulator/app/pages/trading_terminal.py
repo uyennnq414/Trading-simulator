@@ -2,6 +2,7 @@
 
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from html import escape
 from uuid import uuid4
 
 import pandas as pd
@@ -29,6 +30,7 @@ from trading_simulator.app.frontend_common import (
     toast_failure,
     vi_timestamp,
 )
+from trading_simulator.app.pages.price_board import explain
 
 
 def render(*, embedded: bool = False) -> None:
@@ -322,12 +324,15 @@ def _action_key(name: str, order_id: str) -> str:
     return st.session_state[state_key]
 
 
+_TYPE_LABELS = {"LIMIT": "LO", "ATO": "ATO", "ATC": "ATC", "MTL": "MTL"}
+
+
 def _render_order_rows(
     client: BackendClient, session_id: str, account_id: str, orders: list, enabled: bool, symbol: str, status: str,
 ) -> None:
     """Sổ lệnh: Sửa/Hủy cho lệnh đang mở, Ẩn/Hiện cho lệnh đã kết thúc (không xóa dữ liệu)."""
     st.markdown(
-        "<div class='ob-row head'><span>Mã</span><span>Chiều</span><span>Giá</span><span>KL đặt</span>"
+        "<div class='ob-row head'><span>Mã</span><span>Chiều</span><span>Loại · Giá</span><span>KL đặt</span>"
         "<span>Đã khớp</span><span>Còn chờ</span><span>Trạng thái</span><span>Thời gian</span></div>",
         unsafe_allow_html=True,
     )
@@ -340,11 +345,21 @@ def _render_order_rows(
         state = str(row.get("status"))
         side = str(row.get("side"))
         tone = "open" if state in _OPEN else "done" if state == "FILLED" else ""
+        original = str(row.get("original_order_type") or row.get("order_type") or "LIMIT")
+        current = str(row.get("current_order_type") or original)
+        type_text = _TYPE_LABELS.get(original, original)
+        if original == "MTL" and current == "LIMIT":
+            type_text = "MTL→LO"  # remainder converted at mtl_conversion_price
+        price_value = row.get("mtl_conversion_price") if original == "MTL" else row.get("limit_price")
+        price_text = f"{type_text} {format_vi_integer(price_value)}" if price_value is not None else type_text
+        blocker = row.get("change_blocker")
+        can_change = enabled and not blocker
+        can_amend = can_change and current == "LIMIT"
         info, actions = st.columns([6.2, 2.4], vertical_alignment="center")
         info.markdown(
             f"<div class='ob-row{' ob-hidden' if row.get('hidden') else ''}'><b>{row.get('symbol')}</b>"
             f"<span class='{'ob-buy' if side == 'BUY' else 'ob-sell'}'>{'MUA' if side == 'BUY' else 'BÁN'}</span>"
-            f"<span>{format_vi_integer(row.get('limit_price'))}</span><span>{format_vi_integer(row.get('quantity'))}</span>"
+            f"<span>{escape(price_text)}</span><span>{format_vi_integer(row.get('quantity'))}</span>"
             f"<span>{format_vi_integer(row.get('executed_quantity'))}</span><span>{format_vi_integer(row.get('remaining_quantity'))}</span>"
             f"<span><i class='ob-status {tone}'>{display_status(state)}</i>{' · đã ẩn' if row.get('hidden') else ''}</span>"
             f"<span>{vi_timestamp(row.get('created_at'))[-8:]}</span></div>",
@@ -353,11 +368,13 @@ def _render_order_rows(
         with actions:
             if state in _OPEN:
                 edit_col, cancel_col = st.columns(2)
-                if edit_col.button("Sửa", key=f"ob_edit_{order_id}", disabled=not enabled, use_container_width=True):
+                reason = explain(blocker) if blocker else None
+                if edit_col.button("Sửa", key=f"ob_edit_{order_id}", disabled=not can_amend, use_container_width=True,
+                                   help=reason or (None if current == "LIMIT" else "Chỉ sửa được lệnh LO.")):
                     _amend_dialog(client, session_id, account_id, row, symbol, status)
                 partial = state == "PARTIALLY_FILLED"
                 if cancel_col.button("Hủy phần còn lại" if partial else "Hủy", key=f"ob_cancel_{order_id}",
-                                     disabled=not enabled, use_container_width=True):
+                                     disabled=not can_change, use_container_width=True, help=reason):
                     result = client.delete(
                         f"/trading/orders/{order_id}", params={"session_id": session_id, "account_id": account_id},
                         json_body={"idempotency_key": _action_key("cancel", order_id)},

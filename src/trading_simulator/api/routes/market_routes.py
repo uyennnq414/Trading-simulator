@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from collections.abc import Mapping
 import re
@@ -1351,6 +1351,18 @@ def _ssi_stream_payload(request: Request) -> dict[str, object]:
     return stream.status_payload
 
 
+def _order_types_now(runtime, historical) -> list[str]:
+    """LO always; ATO in ATO, ATC in ATC, MTL in continuous windows (luat_hose.json phien[].lenh)."""
+    if historical is None or runtime is None:
+        return ["LIMIT"]
+    code = runtime.auction_code(historical.now())
+    if code is not None:
+        return ["LIMIT", code]
+    local = historical.now().astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).time()
+    continuous = time(9, 15) <= local < time(11, 30) or time(13, 0) <= local < time(14, 30)
+    return ["LIMIT", "MTL"] if continuous else ["LIMIT"]
+
+
 def _runtime_capability_payload(
     request: Request, *, session: Session | None = None, symbol: str | None = None,
     session_id: UUID | None = None,
@@ -1405,6 +1417,9 @@ def _runtime_capability_payload(
         "simulation_session_basis": session_basis,
         "simulation_security_basis": security_basis,
         "liquidity_policy": HISTORICAL_LIQUIDITY_POLICY if historical is not None else None,
+        # Periodic auction in progress at the simulated time (ATO/ATC) and the order types the session accepts.
+        "auction_session": runtime.auction_code(historical.now()) if historical is not None and runtime is not None else None,
+        "order_types": _order_types_now(runtime, historical),
         "rule_policy_basis": runtime.historical_rule_basis if historical is not None and runtime is not None else None,
         "quote_unit_status": HISTORICAL_QUOTE_UNIT_BASIS if historical is not None else "SIMULATION_ASSUMPTION",
         "quote_price_unit": "VND",

@@ -482,8 +482,11 @@ _NOTIFY_ICONS = {
     "ORDER_PARTIALLY_FILLED": ":material/pie_chart:", "ORDER_AMENDED": ":material/edit:",
     "ORDER_CANCELED": ":material/cancel:", "ORDER_AUTO_CANCELED": ":material/schedule:",
     "ORDER_HIDDEN": ":material/visibility_off:", "ORDER_REJECTED": ":material/error:",
-    "SETTLED_T2": ":material/account_balance:",
+    "SETTLED_T2": ":material/account_balance:", "ORDER_AUCTION_FILLED": ":material/gavel:",
+    "ORDER_AUCTION_EXPIRED": ":material/timer_off:", "ORDER_MTL_CONVERTED": ":material/swap_horiz:",
+    "ORDER_MTL_CANCELED": ":material/cancel:",
 }
+_TYPE_LABELS = {"LIMIT": "LO", "ATO": "ATO", "ATC": "ATC", "MTL": "MTL"}
 _SIDE_LABELS = {"BUY": "MUA", "SELL": "BÁN"}
 
 
@@ -507,12 +510,13 @@ def _notification_time(value: object) -> str:
 def notification_text(item: dict[str, Any]) -> str:
     """Mã, chiều, giá, khối lượng, thời gian, trạng thái, phần còn chờ và lý do."""
     side = _SIDE_LABELS.get(str(item.get("side")), str(item.get("side") or ""))
-    parts = [f"**{item.get('title')}**", f"{side} {item.get('symbol') or ''}".strip()]
+    order_type = _TYPE_LABELS.get(str(item.get("order_type")), "") if item.get("order_type") else ""
+    parts = [f"**{item.get('title')}**", f"{side} {order_type} {item.get('symbol') or ''}".replace("  ", " ").strip()]
     if item.get("quantity") is not None:
         parts.append(f"KL {format_vi_integer(item.get('quantity'))}")
     if item.get("price") is not None:
         parts.append(f"giá {format_vi_integer(item.get('price'))}")
-    if item.get("kind") in {"ORDER_PLACED", "ORDER_PARTIALLY_FILLED", "ORDER_AMENDED"}:
+    if item.get("kind") in {"ORDER_PLACED", "ORDER_PARTIALLY_FILLED", "ORDER_AMENDED", "ORDER_MTL_CONVERTED"}:
         parts.append(f"còn chờ {format_vi_integer(item.get('remaining'))}")
     parts.append(display_status(item.get("status")))
     parts.append(_notification_time(item.get("at")))

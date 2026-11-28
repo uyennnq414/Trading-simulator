@@ -12,43 +12,69 @@
       "ma": "TRUOC_GIO",
       "ten": "Truoc gio giao dich",
       "tu": "00:00",
-      "den": "09:00"
+      "den": "09:00",
+      "lenh": [],
+      "huy": false
     },
     {
       "ma": "ATO",
       "ten": "Khop lenh dinh ky mo cua",
       "tu": "09:00",
-      "den": "09:15"
+      "den": "09:15",
+      "lenh": [
+        "LO",
+        "ATO"
+      ],
+      "huy": false
     },
     {
       "ma": "LT_SANG",
       "ten": "Khop lenh lien tuc sang",
       "tu": "09:15",
-      "den": "11:30"
+      "den": "11:30",
+      "lenh": [
+        "LO",
+        "MTL"
+      ],
+      "huy": true
     },
     {
       "ma": "NGHI_TRUA",
       "ten": "Nghi trua",
       "tu": "11:30",
-      "den": "13:00"
+      "den": "13:00",
+      "lenh": [],
+      "huy": true
     },
     {
       "ma": "LT_CHIEU",
       "ten": "Khop lenh lien tuc chieu",
       "tu": "13:00",
-      "den": "14:30"
+      "den": "14:30",
+      "lenh": [
+        "LO",
+        "MTL"
+      ],
+      "huy": true
     },
     {
       "ma": "ATC",
       "ten": "Khop lenh dinh ky dong cua",
       "tu": "14:30",
-      "den": "14:45"
+      "den": "14:45",
+      "lenh": [
+        "LO",
+        "ATC"
+      ],
+      "huy": false
     },
     {
       "ma": "SAU_GIO",
       "ten": "Sau gio khop lenh",
       "tu": "14:45",
-      "den": "24:00"
+      "den": "24:00",
+      "lenh": [],
+      "huy": false
     }
   ],
   "buoc_gia": [
@@ -80,5 +106,7 @@
       "HALT",
       "DELISTED"
     ]
-  }
+  },
+  "thanh_khoan_dinh_ky_pct": 20,
+  "_ghi_chu_dinh_ky": "Khớp định kỳ lịch sử: lệnh ATO/ATC/LO chỉ được dùng chung tối đa thanh_khoan_dinh_ky_pct % khối lượng khớp định kỳ thực tế (làm tròn xuống lô) mỗi chiều, mỗi mã, mỗi phiên mô phỏng."
 }

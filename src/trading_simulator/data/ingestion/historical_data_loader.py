@@ -330,6 +330,68 @@ class HistoricalDataLoader:
             if accepted:
                 yield partition, path
 
+    @lru_cache(maxsize=8)
+    def auction_runs(self, day: date) -> dict[tuple[str, str], dict]:
+        """Identify recorded periodic-auction matches of one day: {(symbol, "ATO"|"ATC"): run}.
+
+        Exchange time (``trade.t``) 09:15:00 / 14:45:00 alone is not proof of an auction print: continuous trades
+        can share that second. A run is accepted only when the exchange-timestamped prints, in receipt order,
+        form one contiguous block at a single price whose cumulative volume chains without gaps:
+        - ATO: the first trades of the day, starting from cumulative volume 0;
+        - ATC: starting exactly at the cumulative volume of the last earlier trade of the symbol.
+        Anything else is not identified and the symbol has no auction liquidity that session. Bounded by the
+        day's trade rows; computed once per day and cached.
+        """
+        result: dict[tuple[str, str], dict] = {}
+        forms = (day.strftime("%Y/%m/%d"), day.isoformat(), day.strftime("%d/%m/%Y"))
+        for _, path in self.legacy_files(day):
+            with read_database(path) as db:
+                if not _checked_table(db, "trade", "id,ts_ms,ts,symbol,t,price,qty,total_vol"):
+                    return result
+                for code, clock in (("ATO", "09:15:00"), ("ATC", "14:45:00")):
+                    stamps = [f"{form} {clock}" for form in forms]
+                    slots = ",".join("?" for _ in stamps)
+                    rows = db.execute(
+                        f"""SELECT id,ts_ms,ts,symbol,price,qty,total_vol FROM trade WHERE t IN ({slots})
+                            ORDER BY symbol,ts_ms,id""", stamps,
+                    ).fetchall()
+                    for symbol, prints in groupby(rows, key=lambda row: row["symbol"]):
+                        prints = list(prints)
+                        first = prints[0]
+                        try:
+                            price, start = int(first["price"]), int(first["total_vol"]) - int(first["qty"])
+                        except (TypeError, ValueError):
+                            continue
+                        if code == "ATO":
+                            expected = 0
+                        else:
+                            before = db.execute(
+                                "SELECT total_vol FROM trade WHERE symbol=? AND ts_ms<? ORDER BY ts_ms DESC,id DESC LIMIT 1",
+                                (symbol, first["ts_ms"]),
+                            ).fetchone()
+                            expected = int(before["total_vol"]) if before and before["total_vol"] is not None else None
+                        if expected is None or start != expected or price <= 0:
+                            continue
+                        volume, cumulative, last = 0, start, None
+                        for row in prints:
+                            try:
+                                quantity, total = int(row["qty"]), int(row["total_vol"])
+                            except (TypeError, ValueError):
+                                break
+                            if int(row["price"]) != price or quantity <= 0 or total != cumulative + quantity:
+                                break
+                            volume += quantity
+                            cumulative = total
+                            last = row
+                        if last is None or volume <= 0:
+                            continue
+                        result[symbol, code] = {
+                            "symbol": symbol, "session": code, "price": price, "volume": volume,
+                            "first_id": first["id"], "last_id": last["id"], "first_ts": first["ts"], "last_ts": last["ts"],
+                            "source_reference": f"archive:{path.name}:trade:{first['id']}-{last['id']}",
+                        }
+        return result
+
     @lru_cache(maxsize=16)
     def has_trades(self, day: date) -> bool:
         for _, path in self.legacy_files(day):
@@ -532,7 +594,13 @@ class SQLiteMarketDataAdapter:
         else:
             self._initial_target = max(self._as_of, self._initial_target)
 
-    def matching_depth(self, event: dict, at: datetime):
+    def auction_depth(self, event: dict, at: datetime):
+        """Quote depth observed during ATO/ATC (session label ATO/ATC allowed, crossed book allowed).
+
+        Used only to estimate the visible queue ahead of an LO at the auction price; never as liquidity."""
+        return self.matching_depth(event, at, auction=True)
+
+    def matching_depth(self, event: dict, at: datetime, *, auction: bool = False):
         """Read the approved historical archive's observed depth at scale 1.
 
         The user has confirmed VND/share prices and share quantities for the demo
@@ -546,7 +614,7 @@ class SQLiteMarketDataAdapter:
             or event.get("partial") != 0
             or event.get("price_unit") not in (None, "", "VND")
             or event.get("quantity_unit") not in (None, "", "SHARES")
-            or event.get("session") not in (None, "LO")
+            or event.get("session") not in ((None, "LO", "ATO", "ATC") if auction else (None, "LO"))
         ):
             return None
         try:
@@ -574,7 +642,7 @@ class SQLiteMarketDataAdapter:
                 return None
             sides.append(tuple(levels))
         bids, asks = sides
-        if bids and asks and bids[0][0] >= asks[0][0]:
+        if not auction and bids and asks and bids[0][0] >= asks[0][0]:
             return None
         return bids, asks
 

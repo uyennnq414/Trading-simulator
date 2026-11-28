@@ -10,6 +10,8 @@ import math
 
 from trading_simulator.data.collector import cau_hinh as CH
 
+MUA, BAN = "MUA", "BAN"
+
 
 def tran_san_tu_tc(tc: float) -> tuple[int, int]:
     """Trần/sàn HOSE từ giá tham chiếu: ±biên độ (7%), trần làm tròn xuống, sàn làm tròn lên theo bước giá.
@@ -42,3 +44,13 @@ def them_buoc(gia: int, so_buoc: int) -> int:
         else:
             g = g - buoc_gia(g - 1)
     return g
+
+
+def gia_mtl_con_lai(gia_khop_cuoi: int, chieu: str, tran: int | None, san: int | None) -> int:
+    """Phần còn lại của MTL thành LO ở giá khớp cuối ±1 bước giá, không vượt trần/sàn (OrderTempo, nguyên văn).
+    Trading Simulator dùng hàm này khi chuyển phần chưa khớp của lệnh MTL thành LO."""
+    if chieu == MUA:
+        g = them_buoc(gia_khop_cuoi, 1)
+        return min(g, tran) if tran else g
+    g = them_buoc(gia_khop_cuoi, -1)
+    return max(g, san) if san else g

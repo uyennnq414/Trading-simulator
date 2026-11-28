@@ -1,7 +1,7 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from trading_simulator.config.constants import MarketDataSource, OrderType
+from trading_simulator.config.constants import PRICELESS_ORDER_TYPES, MarketDataSource, OrderType
 from trading_simulator.config.settings import ConfigError
 from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
 from trading_simulator.core.exchange.lot_size import is_valid_lot
@@ -41,15 +41,25 @@ class OrderValidator:
         security_status: str | None,
         at: datetime,
         action: str = "PLACE",
-    ) -> None:
-        """Perform O(b + w) checks for b tick bands and w session windows."""
+    ) -> dict | None:
+        """Perform O(b + w) checks for b tick bands and w session windows; return the resolved price band.
+
+        LO needs a price. ATO/ATC/MTL carry no price (HOSE order types inherited from OrderTempo); whether a type
+        is accepted at ``at`` comes from the SESSION rule windows (luat_hose.json: phien[].lenh).
+        """
         if at.tzinfo is None or at.utcoffset() is None:
             raise ValueError("Order validation time must include a timezone.")
         if action != "CANCEL":
             if security_type.upper() != "EQUITY":
                 raise OrderValidationError("Only equities are supported for simulated trading.")
-            if request.order_type != OrderType.LIMIT or request.limit_price is None:
-                raise OrderValidationError("Only LIMIT orders with a limit price are supported.")
+            if request.order_type == OrderType.LIMIT:
+                if request.limit_price is None:
+                    raise OrderValidationError("LIMIT orders require a limit price.")
+            elif request.order_type in PRICELESS_ORDER_TYPES:
+                if request.limit_price is not None and action == "PLACE":
+                    raise OrderValidationError(f"{request.order_type.value} orders do not take a price.")
+            else:
+                raise OrderValidationError("Supported order types are LO, ATO, ATC and MTL.")
         observed = self._market_state.session(exchange) if self._market_state else None
         if not self._sessions.allows(
             exchange, security_type, at=at, action=action, order_type=request.order_type.value,
@@ -58,7 +68,7 @@ class OrderValidator:
         ):
             raise OrderValidationError("The scheduled and observed session does not allow this order.")
         if action == "CANCEL":
-            return
+            return None
 
         rule_date = at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
         rules = self._rules.active_rules(exchange, security_type, on_date=rule_date)
@@ -82,7 +92,7 @@ class OrderValidator:
         lot_rule = {**rules["LOT"].rule_value, "allow_odd_lot": False}
         if not is_valid_lot(request.quantity, lot_rule):
             raise OrderValidationError("Order quantity violates the active lot-size rule.")
-        if not is_valid_tick(request.limit_price, rules["TICK"].rule_value):
+        if request.limit_price is not None and not is_valid_tick(request.limit_price, rules["TICK"].rule_value):
             raise OrderValidationError("Limit price violates the active tick-size rule.")
         band_rule = resolve_price_band(
             rules["BAND"].rule_value,
@@ -91,5 +101,6 @@ class OrderValidator:
             security_status=security_status,
             allow_configured_limits=self._source == MarketDataSource.FAKE,
         )
-        if not is_within_price_limits(request.limit_price, band_rule):
+        if request.limit_price is not None and not is_within_price_limits(request.limit_price, band_rule):
             raise OrderValidationError("Limit price is outside the active price limits.")
+        return band_rule

@@ -66,8 +66,9 @@ class TradingTerminal:
         security_is_active: bool,
         security_status: str | None,
         at: datetime,
-    ) -> None:
-        self._validator.validate(
+    ) -> dict | None:
+        """Validate a new order and return the resolved daily price band (floor/ceiling)."""
+        return self._validator.validate(
             request,
             exchange=exchange,
             security_type=security_type,
@@ -248,6 +249,26 @@ class TradingTerminal:
             )
 
         return await execution_recorder.run_transaction(match_once)
+
+    async def execute_allocations(
+        self,
+        allocations: list[tuple[UUID, int]],
+        *,
+        price: int,
+        liquidity: SharedMarketLiquidityPool,
+        execution_recorder: ExecutionRecorder,
+        tick_rule: dict[str, object],
+        band_rule: dict[str, object],
+        lot_size: int,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> list[Execution]:
+        async def execute_once() -> list[Execution]:
+            return await self._matcher.execute_allocations(
+                allocations, price=price, oms=self._oms, liquidity=liquidity, execution_sink=execution_recorder,
+                tick_rule=tick_rule, band_rule=band_rule, lot_size=lot_size, clock=clock,
+            )
+
+        return await execution_recorder.run_transaction(execute_once)
 
     def order(self, order_id: UUID) -> ManagedOrder | None:
         return self._oms.get_order(order_id)

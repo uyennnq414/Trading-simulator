@@ -28,6 +28,7 @@ from trading_simulator.app.frontend_common import (
 )
 
 BOARDS = ("VN30", "HOSE", "HNX", "UPCOM")
+ORDER_TYPE_LABELS = {"LIMIT": "LO", "ATO": "ATO", "ATC": "ATC", "MTL": "MTL"}
 BOARD_LABELS = {"VN30": "VN30", "HOSE": "HOSE", "HNX": "HNX", "UPCOM": "UPCoM"}
 UP, DOWN, REF, CEIL, FLOOR, MUTED = "#13A36A", "#E5484D", "#C98A00", "#B43BC8", "#0B8FCF", "#6B7C85"
 
@@ -44,10 +45,20 @@ REASONS = {
     "READ_ONLY_STARTUP": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
     "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
     "SSI_STREAM_NOT_CONNECTED": "Chưa kết nối luồng dữ liệu SSI.",
+    "HISTORICAL_AUCTION_DATA_UNAVAILABLE": "Không có dữ liệu khớp định kỳ thực tế (Trade) của mã trong phiên này nên khóa đặt lệnh phiên định kỳ; chỉ xem dữ liệu.",
+    "HISTORICAL_AUCTION_CLOSED": "Phiên định kỳ của mã đã khớp xong.",
+    "AUCTION_SESSION_REQUIRED": "Lệnh ATO chỉ đặt trong 09:00–09:15, lệnh ATC chỉ đặt trong 14:30–14:45.",
+    "AUCTION_EXECUTION_PENDING": "Đang chờ khớp định kỳ của mã; thử lại sau ít giây.",
+    "AUCTION_CHANGE_NOT_ALLOWED": "Không được sửa/hủy lệnh trong phiên ATO và ATC.",
+    "AUCTION_ORDER_LOCKED": "Lệnh ATO/ATC không sửa/hủy được; phần chưa khớp tự hủy sau phiên định kỳ.",
+    "ORDER_TYPE_NOT_AMENDABLE": "Chỉ sửa được lệnh LO (kể cả phần MTL đã chuyển thành LO).",
+    "does not allow this order": "Loại lệnh không được phép trong phiên hiện tại (ATO: LO/ATO · liên tục: LO/MTL · ATC: LO/ATC).",
+    "do not take a price": "Lệnh ATO/ATC/MTL không nhập giá.",
     "SSI_FRESH_VALIDATED_BOOK_REQUIRED": "Chưa có sổ lệnh SSI hợp lệ cho mã này.",
 }
 STRUCTURAL_BLOCKERS = {
     "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED", "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE",
+    "HISTORICAL_AUCTION_DATA_UNAVAILABLE", "HISTORICAL_AUCTION_CLOSED",
     "READ_ONLY_STARTUP", "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED",
 }
 
@@ -346,7 +357,8 @@ def order_eligibility(client: BackendClient, symbol: str) -> dict[str, Any]:
     if data.get("runtime_mode") == "READ_ONLY_STARTUP" or reason in STRUCTURAL_BLOCKERS:
         return {"allowed": False, "reason": explain(reason or "READ_ONLY_STARTUP"), "hint": None, "session": (session_id, account_id)}
     hint = explain(reason) if data.get("order_entry_status") != "AVAILABLE" and reason else None
-    return {"allowed": True, "reason": None, "hint": hint, "session": (session_id, account_id)}
+    return {"allowed": True, "reason": None, "hint": hint, "session": (session_id, account_id),
+            "order_types": data.get("order_types") or ["LIMIT"], "auction_session": data.get("auction_session")}
 
 
 def _stock_detail(client: BackendClient, row: dict[str, Any], eligibility: dict[str, Any]) -> None:
@@ -541,7 +553,7 @@ def _order_form(client: BackendClient, row: dict[str, Any], eligibility: dict[st
     symbol = row["symbol"]
     session_id, account_id = eligibility["session"]
     st.markdown(
-        f"<div class='sd-head'><span class='sd-sym'>{escape(symbol)}</span><span class='sd-ex'>Đặt lệnh LO mô phỏng</span></div>",
+        f"<div class='sd-head'><span class='sd-sym'>{escape(symbol)}</span><span class='sd-ex'>Đặt lệnh mô phỏng</span></div>",
         unsafe_allow_html=True,
     )
     side = st.segmented_control("Chiều lệnh", ["MUA", "BÁN"], default="MUA", key="order_side",
@@ -563,13 +575,41 @@ def _order_form(client: BackendClient, row: dict[str, Any], eligibility: dict[st
         f"{format_vi_integer(cash, suffix=' VND') if is_buy else format_vi_integer(sellable)}</b></div></div>",
         unsafe_allow_html=True)
     nonce = st.session_state.setdefault("order_nonce", str(uuid4()))
+    # Order types the current session accepts (backend rules): ATO 09:00–09:15, continuous LO/MTL, ATC 14:30–14:45.
+    allowed_types = [item for item in eligibility.get("order_types") or ["LIMIT"] if item in ORDER_TYPE_LABELS] or ["LIMIT"]
+    order_type = st.segmented_control(
+        "Loại lệnh", allowed_types, default=allowed_types[0], key=f"order_type_{symbol}",
+        format_func=lambda item: ORDER_TYPE_LABELS[item],
+    ) or allowed_types[0]
+    priceless = order_type != "LIMIT"
     price_col, qty_col = st.columns(2)
-    price = price_col.number_input("Giá (VND)", min_value=10, value=int(suggested), step=_tick(int(suggested)),
-                                   key=f"order_price_{symbol}_{side}")
+    price = None
+    if not priceless:
+        price = price_col.number_input("Giá (VND)", min_value=10, value=int(suggested), step=_tick(int(suggested)),
+                                       key=f"order_price_{symbol}_{side}")
+    else:
+        price_col.markdown(f"<div class='sd-total'>Giá <b>{ORDER_TYPE_LABELS[order_type]}</b>"
+                           "<span>Không nhập giá</span></div>", unsafe_allow_html=True)
     quantity = qty_col.number_input("Khối lượng (cổ phiếu)", min_value=100, value=100, step=100, key=f"order_qty_{symbol}")
-    value = int(price) * int(quantity)
-    st.markdown(f"<div class='sd-total'>Giá trị lệnh <b>{format_vi_integer(value, suffix=' VND')}</b>"
-                "<span>Phí 0 · Thuế 0 · Thanh toán T+2</span></div>", unsafe_allow_html=True)
+    if not priceless:
+        value = int(price) * int(quantity)
+        st.markdown(f"<div class='sd-total'>Giá trị lệnh <b>{format_vi_integer(value, suffix=' VND')}</b>"
+                    "<span>Phí 0 · Thuế 0 · Thanh toán T+2</span></div>", unsafe_allow_html=True)
+    elif is_buy:
+        ceiling = _dec(row.get("ceiling"))
+        reserve = int(ceiling) * int(quantity) if ceiling else None
+        st.markdown(f"<div class='sd-total'>Tiền giữ chỗ theo giá trần <b>{format_vi_integer(reserve, suffix=' VND') if reserve else '—'}</b>"
+                    "<span>Thanh toán theo giá khớp thực tế; phần dư được giải phóng · Phí 0 · Thuế 0 · T+2</span></div>",
+                    unsafe_allow_html=True)
+    else:
+        st.markdown("<div class='sd-total'>Giữ chỗ chứng khoán theo khối lượng đặt"
+                    "<span>Phí 0 · Thuế 0 · Thanh toán T+2</span></div>", unsafe_allow_html=True)
+    if order_type in {"ATO", "ATC"}:
+        st.caption(f"Lệnh {order_type} được giữ chỗ ngay và chỉ khớp khi kết thúc phiên định kỳ, tại giá khớp định kỳ thực tế; "
+                   "phần chưa khớp tự hủy. Không sửa/hủy được trong phiên ATO/ATC.")
+    elif order_type == "MTL":
+        st.caption("MTL khớp ngay từ giá đối ứng tốt nhất; không có đối ứng thì hủy. Phần còn lại chuyển thành LO tại "
+                   "giá khớp cuối ± 1 bước giá (không vượt trần/sàn).")
     if eligibility.get("hint"):
         st.info(eligibility["hint"])
     back, submit = st.columns([1, 1.6])
@@ -582,8 +622,8 @@ def _order_form(client: BackendClient, row: dict[str, Any], eligibility: dict[st
             st.session_state["order_result"] = ApiResponse(False, 422, message="Khối lượng phải là bội số của lô 100 cổ phiếu.")
         else:
             result = client.post("/trading/orders", json_body={
-                "account_id": account_id, "symbol": symbol, "side": "BUY" if is_buy else "SELL", "order_type": "LIMIT",
-                "quantity": int(quantity), "limit_price": int(price), "idempotency_key": nonce,
+                "account_id": account_id, "symbol": symbol, "side": "BUY" if is_buy else "SELL", "order_type": order_type,
+                "quantity": int(quantity), "limit_price": int(price) if price is not None else None, "idempotency_key": nonce,
             })
             st.session_state["order_result"] = result
             st.session_state["order_nonce"] = str(uuid4())
@@ -593,8 +633,10 @@ def _order_form(client: BackendClient, row: dict[str, Any], eligibility: dict[st
             data = result.data
             status = {"PENDING": "Đang chờ khớp", "PARTIALLY_FILLED": "Khớp một phần", "FILLED": "Đã khớp",
                       "REJECTED": "Bị từ chối"}.get(str(data.get("status")), str(data.get("status")))
+            price_text = (format_vi_integer(data.get("limit_price")) if data.get("limit_price") is not None
+                          else ORDER_TYPE_LABELS.get(str(data.get("order_type")), str(data.get("order_type"))))
             st.success(f"Đã gửi lệnh {side} {format_vi_integer(data.get('quantity'))} {symbol} giá "
-                       f"{format_vi_integer(data.get('limit_price'))} · {status}. Xem trạng thái ở mục Sổ lệnh bên dưới bảng giá.")
+                       f"{price_text} · {status}. Xem trạng thái ở mục Sổ lệnh bên dưới bảng giá.")
         else:
             detail = result.data.get("detail") if isinstance(result.data, dict) else None
             reason = detail.get("reason") if isinstance(detail, dict) else detail or result.message

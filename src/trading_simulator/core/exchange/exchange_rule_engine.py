@@ -29,9 +29,9 @@ class ExchangeRule:
 
 
 CONFIG_RULE_EXCHANGE = "HOSE"
-# Session codes of config/luat_hose.json -> simulator session states. The simulator keeps its own business:
-# LO orders are placed, amended, cancelled and matched only in the continuous windows.
+# Session codes of config/luat_hose.json -> simulator session states, and its order codes -> OrderType values.
 _CONFIG_SESSIONS = {"ATO": "ATO", "LT_SANG": "CONTINUOUS", "LT_CHIEU": "CONTINUOUS", "ATC": "ATC"}
+_CONFIG_ORDER_TYPES = {"LO": "LIMIT", "ATO": "ATO", "ATC": "ATC", "MTL": "MTL"}
 
 
 @lru_cache(maxsize=1)
@@ -53,6 +53,7 @@ def config_hose_rules() -> tuple[ExchangeRule, ...]:
             lower = upper
         lot = int(raw["lo"])
         rate = str(Decimal(str(raw["bien_do_pct"])) / 100)
+        auction_share = str(Decimal(str(raw.get("thanh_khoan_dinh_ky_pct", 20))) / 100)
         statuses = raw["trang_thai_ma"]
         allowed, blocked = list(statuses["cho_phep"]), list(statuses["chan"])
         windows = []
@@ -60,11 +61,17 @@ def config_hose_rules() -> tuple[ExchangeRule, ...]:
             state = _CONFIG_SESSIONS.get(phase["ma"])
             if state is None:
                 continue
-            active = state == "CONTINUOUS"
+            continuous = state == "CONTINUOUS"
+            order_types = [_CONFIG_ORDER_TYPES[code] for code in phase.get("lenh", []) if code in _CONFIG_ORDER_TYPES]
+            changeable = bool(phase.get("huy", False))
             windows.append({
                 "state": state, "start": phase["tu"], "end": phase["den"],
-                "allowed_order_types": ["LIMIT"] if active else [],
-                "allowed_actions": {action: active for action in ("PLACE", "AMEND", "CANCEL", "MATCH")},
+                "allowed_order_types": order_types,
+                # Continuous windows match on observed depth/trades. ATO/ATC accept orders that execute once at
+                # the end of the window (historical auction matching); OrderTempo forbids amend/cancel there.
+                "allowed_actions": {
+                    "PLACE": bool(order_types), "AMEND": changeable, "CANCEL": changeable, "MATCH": continuous,
+                },
             })
         source = "ORDERTEMPO_CONFIG: luat_hose.json; " + "; ".join(raw.get("nguon", []))
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError) as exc:
@@ -74,7 +81,7 @@ def config_hose_rules() -> tuple[ExchangeRule, ...]:
         "TICK": {"bands": bands},
         "LOT": {"lot_size": lot, "odd_lot_min": 1, "odd_lot_max": lot - 1, "allow_odd_lot": False},
         "STATUS": {"allowed_statuses": allowed, "blocked_statuses": blocked},
-        "SESSION": {"timezone": "Asia/Ho_Chi_Minh", "windows": windows},
+        "SESSION": {"timezone": "Asia/Ho_Chi_Minh", "windows": windows, "auction_liquidity_share": auction_share},
     }
     return tuple(
         ExchangeRule(

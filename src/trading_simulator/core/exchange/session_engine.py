@@ -8,6 +8,7 @@ from trading_simulator.core.market.market_state import SessionStatus
 from trading_simulator.finance.policies.trading_calendar import CalendarService
 
 _BUSINESS_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+_AUCTION_STATES = frozenset({"ATO", "ATC"})
 
 
 class SessionEngine:
@@ -118,6 +119,9 @@ class SessionEngine:
         if not isinstance(allowed, bool):
             raise ConfigError(f"SESSION window must define boolean action '{action}'.")
         if action in {"PLACE", "AMEND", "MATCH"} and require_observation:
+            if window.get("state") in _AUCTION_STATES:
+                # Periodic auction: orders are only accepted once the observed market flag confirms the same auction.
+                return allowed and action == "PLACE" and self._confirmed_auction(window, at, observed)
             return allowed and self._matching_window(
                 window, exchange, security_type, at=at, observed=observed, allow_schedule_only=allow_schedule_only,
             )
@@ -150,6 +154,25 @@ class SessionEngine:
             default="00:00",
         )
         return time.fromisoformat(earliest) <= flag.time() < time.fromisoformat(window["start"])
+
+    def auction_window(self, exchange: str, security_type: str, at: datetime) -> dict[str, Any] | None:
+        """Scheduled ATO/ATC window containing ``at`` (None outside periodic auctions)."""
+        window = self.session_window(exchange, security_type, at)
+        return window if window is not None and window.get("state") in _AUCTION_STATES else None
+
+    @classmethod
+    def _confirmed_auction(
+        cls, window: dict[str, Any], at: datetime, observed: SessionStatus | None,
+    ) -> bool:
+        if (
+            observed is None or not observed.confirmed or observed.state.upper() != window.get("state")
+            or observed.observed_at.utcoffset() is None or observed.observed_at > at
+        ):
+            return False
+        observed_local = observed.observed_at.astimezone(_BUSINESS_ZONE)
+        return observed_local.date() == at.astimezone(_BUSINESS_ZONE).date() and cls._contains(
+            window, observed_local.time()
+        )
 
     @classmethod
     def _confirmed_continuous(

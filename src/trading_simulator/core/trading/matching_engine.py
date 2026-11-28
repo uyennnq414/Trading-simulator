@@ -5,6 +5,7 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from trading_simulator.config.constants import (
+    AUCTION_ORDER_TYPES,
     MarketDataSource,
     OrderSide,
     OrderStatus,
@@ -17,6 +18,15 @@ from trading_simulator.core.market.liquidity_pool import SharedMarketLiquidityPo
 from trading_simulator.core.market.market_state import MarketState
 from trading_simulator.core.trading.oms import ManagedOrder, OrderManagementSystem
 from trading_simulator.models.execution import Execution
+
+
+# An unpriced MTL takes the best price priority of its side (it executes immediately at the best contra prices).
+_MARKET_PRIORITY = -(10**18)
+
+
+def is_continuous_order(order: ManagedOrder) -> bool:
+    """LO, converted MTL (now carrying its LO price) and unpriced MTL take part in continuous matching."""
+    return order.order_type == OrderType.LIMIT or order.order_type == OrderType.MTL
 
 
 class ExecutionSink(Protocol):
@@ -32,14 +42,19 @@ class PriorityOrderQueue:
         self._queued: set[tuple[UUID, int]] = set()
 
     def enqueue(self, order: ManagedOrder) -> bool:
-        if order.order_type != OrderType.LIMIT or order.limit_price is None:
+        if order.order_type in AUCTION_ORDER_TYPES:
+            return False  # ATO/ATC execute only in the periodic auction
+        if not is_continuous_order(order) or (order.order_type == OrderType.LIMIT and order.limit_price is None):
             raise ConfigError("Priority matching requires a configured limit-order price.")
         revision_key = (order.order_id, order.priority_revision)
         if revision_key in self._queued:
             return False
-        price_priority = (
-            -order.limit_price if order.side == OrderSide.BUY else order.limit_price
-        )
+        if order.limit_price is None:
+            price_priority = _MARKET_PRIORITY
+        else:
+            price_priority = (
+                -order.limit_price if order.side == OrderSide.BUY else order.limit_price
+            )
         heapq.heappush(
             self._heap,
             (
@@ -153,7 +168,7 @@ class MatchingEngine:
         executions: list[Execution] = []
 
         while (order := queue.peek(oms)) is not None:
-            if order.order_type != OrderType.LIMIT or order.limit_price is None:
+            if not is_continuous_order(order) or (order.order_type == OrderType.LIMIT and order.limit_price is None):
                 raise ConfigError("Matching requires a limit-order price and configured priority rule.")
             contra_side = OrderSide.SELL if order.side == OrderSide.BUY else OrderSide.BUY
             levels = await liquidity.levels(order.symbol, contra_side)
@@ -236,10 +251,70 @@ class MatchingEngine:
             break
         return executions
 
+    async def execute_allocations(
+        self,
+        allocations: list[tuple[UUID, int]],
+        *,
+        price: int,
+        oms: OrderManagementSystem,
+        liquidity: SharedMarketLiquidityPool,
+        execution_sink: ExecutionSink,
+        tick_rule: dict[str, object],
+        band_rule: dict[str, object],
+        lot_size: int,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> list[Execution]:
+        """Historical periodic auction: execute pre-allocated quantities at the recorded auction price.
+
+        Allocation (priority, shared 20% cap, queue ahead) is decided by the caller; this reuses the pool
+        reserve/consume and the ExecutionRecorder (OMS + Ledger in one transaction). O(a log n) for a allocations.
+        """
+        if liquidity.source != self.source.value:
+            raise ConfigError("Auction execution liquidity belongs to another source.")
+        if not is_valid_tick(price, tick_rule) or not is_within_price_limits(price, band_rule):
+            raise ValueError(f"Recorded auction price {price} violates the active tick or price limits.")
+        record_match = getattr(execution_sink, "record_match", None)
+        if record_match is None:
+            raise ConfigError("Auction execution requires the transactional execution recorder.")
+        executions: list[Execution] = []
+        for order_id, wanted in allocations:
+            order = oms.get_order(order_id)
+            if order is None or order.status not in {OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED}:
+                continue
+            quantity = min(wanted, order.remaining_quantity) // lot_size * lot_size
+            if quantity <= 0:
+                continue
+            contra_side = OrderSide.SELL if order.side == OrderSide.BUY else OrderSide.BUY
+            level = next((item for item in await liquidity.levels(order.symbol, contra_side) if item.price == price), None)
+            if level is None:
+                continue
+            reservation = await liquidity.reserve_up_to(level.pool_id, quantity)
+            if reservation is None:
+                continue
+            if reservation.quantity % lot_size:
+                await liquidity.release(reservation.reservation_id)
+                continue
+            execution = Execution(
+                execution_id=uuid4(), order_id=order.order_id, account_id=order.account_id, symbol=order.symbol,
+                price=price, quantity=reservation.quantity, executed_at=clock(), liquidity_pool_id=level.pool_id,
+            )
+            recorded = False
+            try:
+                recorded = await record_match(
+                    execution, oms=oms, liquidity=liquidity, reservation_id=reservation.reservation_id,
+                )
+            finally:
+                if not recorded:
+                    await liquidity.release(reservation.reservation_id)
+            if recorded:
+                executions.append(execution)
+        return executions
+
     @staticmethod
     def _crosses(order: ManagedOrder, market_price: int) -> bool:
         if order.limit_price is None:
-            return False
+            # Unpriced MTL: any valid contra price (levels are already bounded by the daily price limits).
+            return order.order_type == OrderType.MTL
         if order.side == OrderSide.BUY:
             return order.limit_price >= market_price
         return order.limit_price <= market_price

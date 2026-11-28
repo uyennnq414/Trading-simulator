@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from trading_simulator.config.constants import MarketDataSource, OrderSide, OrderStatus, OrderType
+from trading_simulator.config.constants import (
+    AUCTION_ORDER_TYPES, PRICELESS_ORDER_TYPES, MarketDataSource, OrderSide, OrderStatus, OrderType,
+)
 from trading_simulator.config.settings import ConfigError, Settings, get_settings
 from trading_simulator.core.exchange.exchange_rule_engine import ExchangeRuleEngine
 from trading_simulator.core.finance.cash_reservation import (
@@ -102,6 +104,14 @@ async def list_order_history(
     has_more = len(rows) > limit
     page = rows[:limit]
     hidden_ids = OrderRepository(session).hidden_order_ids(account_id, [row.order_id for row in page]) if view_ready else set()
+    runtime = request.app.state.shared_runtime
+    now = _runtime_now(request)
+
+    def change_blocker(row) -> str | None:
+        if row.status not in {OrderStatus.PENDING.value, OrderStatus.PARTIALLY_FILLED.value}:
+            return None
+        return runtime.auction_change_blocker(session, row.symbol, row.order_type, now)
+
     return {
         "session_id": str(session_id),
         "account_id": str(account_id),
@@ -118,6 +128,10 @@ async def list_order_history(
                 "symbol": row.symbol,
                 "side": row.side,
                 "order_type": row.order_type,
+                "original_order_type": row.order_type,
+                "current_order_type": current_order_type(row.order_type, row.limit_price),
+                "mtl_conversion_price": row.limit_price if row.order_type == OrderType.MTL.value else None,
+                "change_blocker": change_blocker(row),
                 "limit_price": row.limit_price,
                 "quantity": row.quantity,
                 "executed_quantity": row.executed_quantity,
@@ -256,9 +270,11 @@ async def place_order(
             )
         source_holder["source"] = source_runtime.source.value
         validated_scope = True
-        _require_execution_admission(runtime, tx, source, security.symbol, accepted_at, scope_id)
+        _require_execution_admission(
+            runtime, tx, source, security.symbol, accepted_at, scope_id, order_type=request.order_type,
+        )
         terminal = _terminal(tx, source_runtime)
-        terminal.validate_order(
+        band = terminal.validate_order(
             request,
             exchange=security.exchange,
             security_type=security.security_type,
@@ -266,6 +282,7 @@ async def place_order(
             security_status=source_runtime.market_state.security_status(security.symbol),
             at=accepted_at,
         )
+        reserve_price = _reserve_price(request, band)
         _restore_priority_sequence(tx, terminal, scope_id, security.symbol)
         tx.add(
             Order(
@@ -292,7 +309,7 @@ async def place_order(
             side=request.side,
             order_type=request.order_type,
             quantity=request.quantity,
-            reserve_price_vnd=request.limit_price,
+            reserve_price_vnd=reserve_price,
             idempotency_key=request.idempotency_key,
             policy=policy,
         )
@@ -323,9 +340,12 @@ async def place_order(
                     if historical is not None
                     else {}
                 ),
-                "slippage_reference": runtime.slippage_reference(
+                # ATO/ATC: no pre-trade benchmark exists for an auction fill, slippage is N/A.
+                "slippage_reference": None if request.order_type in AUCTION_ORDER_TYPES else runtime.slippage_reference(
                     source_runtime.source, security.symbol, request.side, accepted_at, simulation_session_id=scope_id,
                 ),
+                **({"reserve_price_vnd": reserve_price, "reserve_basis": "CEILING" if request.side == OrderSide.BUY
+                    else "FLOOR"} if request.order_type in PRICELESS_ORDER_TYPES else {}),
             },
         )
         return managed, source
@@ -364,6 +384,10 @@ async def place_order(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if scope_id is not None:
         result = await runtime.dispatch_after_commit(committed_source, managed.symbol, simulation_session_id=scope_id)
+        if managed.order_type == OrderType.MTL:
+            # MTL executes immediately against visible depth; the remainder becomes LO or the order is cancelled.
+            await runtime.finalize_mtl_orders(committed_source, managed.symbol, simulation_session_id=scope_id)
+            result = "DISPATCHED"
         if result == "DISPATCHED":
             session.expire_all()
             managed = _managed_from_record(session.get(Order, managed.order_id))
@@ -419,6 +443,13 @@ async def amend_order(
 
         account, security = _resolve_account_security(tx, record.account_id, record.symbol)
         scope_id = account.simulation_session_id
+        _require_change_allowed(runtime, tx, record, changed_at)
+        if record.order_type != OrderType.LIMIT.value and not (
+            record.order_type == OrderType.MTL.value and record.limit_price is not None
+        ):
+            raise HTTPException(status_code=409, detail={"status": "BLOCKED", "reason": "ORDER_TYPE_NOT_AMENDABLE"})
+        if request.limit_price is None:
+            raise HTTPException(status_code=422, detail="LO amendments require a limit price.")
         _require_execution_admission(runtime, tx, source, record.symbol, changed_at, scope_id)
         terminal = _terminal(tx, source_runtime)
         terminal.validate_amend_order(
@@ -531,6 +562,8 @@ async def cancel_order(
             )
         source_holder["source"] = source
         source_runtime = runtime.for_source(source)
+        if record.status in {OrderStatus.PENDING.value, OrderStatus.PARTIALLY_FILLED.value}:
+            _require_change_allowed(runtime, tx, record, canceled_at)
         source_runtime.oms.discard_order(order_id)
         source_runtime.oms.restore_order(_managed_from_record(record))
         hydrated_projection[0] = True
@@ -683,9 +716,17 @@ def _order_notifications(session: Session, account_id: UUID, source: str, view_r
         for order_id, event_id, payload in history:
             totals[order_id] = totals.get(order_id, 0) + int((payload or {}).get("quantity") or 0)
             filled_upto[event_id] = totals[order_id]
+    # Executions of a historical ATO/ATC auction happen at the time recorded by its per-simulation claim.
+    scope_id = session.scalar(select(SimulationAccount.simulation_session_id).where(SimulationAccount.account_id == account_id))
+    auction_marks = {
+        ((record.response_payload or {}).get("symbol"), _iso(record.created_at))
+        for record in session.scalars(select(IdempotencyRecord).where(
+            IdempotencyRecord.operation == "HISTORICAL_AUCTION", IdempotencyRecord.resource_id == scope_id,
+        ).limit(500))
+    } if scope_id is not None else set()
     items: list[dict] = []
     for event, order in rows:
-        base = {"order_id": str(order.order_id), "symbol": order.symbol, "side": order.side,
+        base = {"order_id": str(order.order_id), "symbol": order.symbol, "side": order.side, "order_type": order.order_type,
                 "at": _iso(event.occurred_at), "quantity": order.quantity, "price": order.limit_price,
                 "remaining": order.quantity - order.executed_quantity, "reason": None}
         payload = event.payload or {}
@@ -697,17 +738,33 @@ def _order_notifications(session: Session, account_id: UUID, source: str, view_r
             kind, title = "ORDER_AMENDED", "Sửa lệnh thành công"
             base.update(price=int(payload["limit_price"]) if str(payload.get("limit_price") or "").isdigit() else order.limit_price,
                         quantity=payload.get("quantity", order.quantity))
+        elif event.event_type == "CANCELED" and payload.get("reason") == "MTL_NO_CONTRA_LIQUIDITY":
+            kind, title = "ORDER_MTL_CANCELED", "Hủy lệnh MTL"
+            base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
+                        reason="Không có thanh khoản đối ứng hợp lệ khi tiếp nhận; tài sản giữ chỗ đã được giải phóng.")
         elif event.event_type == "CANCELED":
             auto = payload.get("reason") == "SESSION_ARCHIVED"
             kind = "ORDER_AUTO_CANCELED" if auto else "ORDER_CANCELED"
             title = "Tự hủy khi đóng phiên" if auto else "Hủy lệnh thành công"
             base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
                         reason="Phiên giao dịch kết thúc hoặc phiên mô phỏng được thay thế." if auto else None)
+        elif event.event_type == "EXPIRED":
+            kind, title = "ORDER_AUCTION_EXPIRED", "Hủy phần chưa khớp sau phiên định kỳ"
+            base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
+                        reason=f"Lệnh {order.order_type} chỉ có hiệu lực trong phiên {order.order_type}.")
+        elif event.event_type == "MTL_CONVERTED":
+            kind, title = "ORDER_MTL_CONVERTED", "Chuyển MTL thành LO"
+            base.update(price=int(payload["limit_price"]) if str(payload.get("limit_price") or "").isdigit() else order.limit_price,
+                        quantity=payload.get("remaining_quantity"), remaining=payload.get("remaining_quantity"),
+                        reason=f"Giá khớp cuối {payload.get('last_fill_price')} ± 1 bước giá.")
         elif event.event_type == "EXECUTION_RECORDED":
             cumulative = filled_upto.get(event.event_id, 0)
             full = cumulative >= order.quantity
             kind = "ORDER_FILLED" if full else "ORDER_PARTIALLY_FILLED"
             title = "Khớp toàn bộ" if full else "Khớp một phần"
+            if (order.symbol, _iso(event.occurred_at)) in auction_marks:
+                kind = "ORDER_AUCTION_FILLED"
+                title = "Khớp định kỳ toàn bộ" if full else "Khớp định kỳ một phần"
             execution_id = UUID(payload["execution_id"]) if payload.get("execution_id") else None
             base.update(quantity=payload.get("quantity"), price=prices.get(execution_id),
                         remaining=max(0, order.quantity - cumulative))
@@ -843,7 +900,29 @@ def update_notification_state(
     return {"changed": changed, "action": request.action}
 
 
-def _require_execution_admission(runtime, session, source: str, symbol: str, at: datetime, scope_id: UUID) -> None:
+def _reserve_price(request: OrderRequest, band: dict | None) -> int | None:
+    """BUY LO: limit price. BUY ATO/ATC/MTL: ceiling. SELL priceless: floor (securities are reserved by quantity)."""
+    if request.order_type not in PRICELESS_ORDER_TYPES:
+        return request.limit_price
+    bound = (band or {}).get("ceiling" if request.side == OrderSide.BUY else "floor")
+    if type(bound) is not int or bound <= 0:
+        raise HTTPException(status_code=503, detail={
+            "status": "BLOCKED", "reason": "HISTORICAL_REFERENCE_FLOOR_CEILING_REQUIRED",
+        })
+    return bound
+
+
+def _require_change_allowed(runtime, session: Session, record: Order, at: datetime) -> None:
+    """HOSE (OrderTempo luat_hose.json, huy=false): no amend/cancel of any order during ATO/ATC, and ATO/ATC
+    orders stay locked until their auction executes or expires."""
+    blocker = runtime.auction_change_blocker(session, record.symbol, record.order_type, at)
+    if blocker:
+        raise HTTPException(status_code=409, detail={"status": "BLOCKED", "reason": blocker})
+
+
+def _require_execution_admission(
+    runtime, session, source: str, symbol: str, at: datetime, scope_id: UUID, *, order_type: OrderType | None = None,
+) -> None:
     blocker = None
     if source == MarketDataSource.SSI:
         blocker = runtime.ssi_order_blocker(
@@ -851,7 +930,7 @@ def _require_execution_admission(runtime, session, source: str, symbol: str, at:
         )
     elif source == MarketDataSource.SQLITE_HISTORICAL:
         blocker = runtime.historical_order_blocker(
-            session, symbol, now=at, simulation_session_id=scope_id,
+            session, symbol, now=at, simulation_session_id=scope_id, order_type=order_type,
         )
     if blocker:
         raise HTTPException(status_code=503, detail={"status": "BLOCKED", "reason": blocker})
@@ -1077,7 +1156,13 @@ def _order_payload(order: ManagedOrder) -> dict[str, object]:
         "remaining_quantity": order.remaining_quantity,
         "limit_price": order.limit_price,
         "status": order.status.value,
+        "current_order_type": current_order_type(order.order_type.value, order.limit_price),
     }
+
+
+def current_order_type(order_type: str, limit_price: int | None) -> str:
+    """An MTL whose remainder was converted keeps its original type and carries the LO price."""
+    return "LIMIT" if order_type == OrderType.MTL.value and limit_price is not None else order_type
 
 
 def _read_source_scope(
