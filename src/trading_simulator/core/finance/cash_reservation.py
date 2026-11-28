@@ -364,6 +364,9 @@ class CashReservationService:
         return self._session.scalar(statement)
 
     def _locked_balance(self, account_id: UUID) -> CashBalance:
+        # populate_existing re-reads the row; with autoflush off, pending in-memory changes (a release just
+        # made, a ledger hold added by the caller) would be discarded. Persist them first.
+        self._session.flush()
         balance = self._session.scalar(
             select(CashBalance)
             .where(CashBalance.account_id == account_id)
@@ -387,6 +390,7 @@ class CashReservationService:
         return balance
 
     def _locked_position(self, account_id: UUID, symbol: str) -> PortfolioPosition | None:
+        self._session.flush()  # same reason as _locked_balance
         return self._session.scalar(
             select(PortfolioPosition)
             .where(

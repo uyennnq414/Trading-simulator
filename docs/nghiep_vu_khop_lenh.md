@@ -46,15 +46,27 @@ Danh sách lấy từ `luat_hose.json` (`phien[].lenh`, `phien[].huy`, kế th�
   - khối lượng lũy kế nối liền: ATO bắt đầu từ 0 (lần khớp đầu tiên trong ngày), ATC bắt đầu đúng tại khối lượng lũy kế của Trade liền trước.
 
   Giá khớp định kỳ là giá của chuỗi này. Hệ thống không tự tính lại giá đấu giá từ ba bước giá.
-- **Thứ tự ưu tiên:** ATO/ATC trước (theo thời gian), sau đó LO theo giá tốt hơn rồi theo thời gian.
+- **Thứ tự ưu tiên** (Quyết định 22/QĐ-HĐTV ngày 16/03/2026, Điều 22: ưu tiên giá, sau đó thời gian). Lệnh ATO/ATC mua mang mức ưu tiên giá của giá trần, ATO/ATC bán mang mức ưu tiên giá của giá sàn:
+
+  | Trường hợp | Lệnh được ưu tiên |
+  | --- | --- |
+  | ATO/ATC và LO mua dưới giá trần / LO bán trên giá sàn | ATO/ATC |
+  | LO mua giá trần / LO bán giá sàn nhập trước ATO/ATC | LO |
+  | LO mua giá trần / LO bán giá sàn nhập sau ATO/ATC | ATO/ATC |
+  | Các lệnh ATO/ATC cùng chiều | Lệnh nhập trước |
+  | Các lệnh LO cùng chiều | Giá tốt hơn, sau đó thời gian |
   - LO mua cao hơn (bán thấp hơn) giá khớp được xét khớp.
   - LO bằng giá khớp dùng cơ chế hàng đợi của Hybrid Matching. Khối lượng hiển thị cùng phía tại giá đó trong Quote cuối cùng của phiên định kỳ được coi là hàng đợi phía trước.
 - **Thanh khoản dùng chung:** mỗi chiều, mỗi mã, mỗi phiên mô phỏng chỉ có floor(20% × khối lượng khớp định kỳ thực tế / 100) × 100 cổ phiếu. Phần này chia cho mọi lệnh và mọi tài khoản của phiên mô phỏng, không cấp riêng cho từng lệnh. Tham số `thanh_khoan_dinh_ky_pct` nằm trong `luat_hose.json`.
 - **Sau phiên định kỳ:**
   - phần ATO/ATC chưa khớp tự hủy và được giải phóng giữ chỗ (trạng thái Hết hạn);
-  - LO còn lại tiếp tục vào phiên liên tục (sau ATO) hoặc chờ đến khi đóng phiên (sau ATC).
+  - LO chưa khớp sau ATO tiếp tục vào phiên liên tục.
+  - LO chưa khớp sau ATC hết hiệu lực khi kết thúc ngày giao dịch (15:00 mô phỏng): trạng thái Hết hạn, lý do `END_OF_DAY`, tài sản giữ chỗ được giải phóng. Mọi lệnh còn mở lúc cuối ngày đều xử lý như vậy.
+- **Không tái sử dụng Trade định kỳ:** Trade đã được nhận diện là khớp định kỳ chỉ dùng cho khớp định kỳ, không đi vào Trade-based Matching của phiên liên tục. Thanh khoản cấp tạm cho phiên định kỳ mà chưa dùng hết được thu hồi ngay trong cùng giao dịch, nên không bị lệnh khác tiêu thụ sau đó.
 - **Không sửa/hủy** bất kỳ lệnh nào trong ATO/ATC, kể cả LO, ở cả frontend và backend. Lệnh ATO/ATC luôn bị khóa.
-- **Mỗi lần thực thi được đánh dấu** theo phiên mô phỏng, mã và phiên định kỳ, nên không khớp lặp khi khởi động lại.
+- **Nguyên tử và idempotent:** với mỗi phiên mô phỏng, các bước sau nằm trong **một giao dịch DB**: dấu "đã xử lý phiên định kỳ" (theo phiên mô phỏng, ngày, mã, ATO/ATC), cấp thanh khoản tạm, toàn bộ execution kèm OMS/Ledger/Portfolio/Settlement, hủy phần ATO/ATC dư và thu hồi thanh khoản thừa.
+  - Lỗi ở bất kỳ bước nào làm toàn bộ được hoàn tác.
+  - Khi khởi động lại, hệ thống nạp các dấu đã lưu nên không khớp lặp và không chặn nhầm phiên liên tục.
 - **Điều kiện dữ liệu** xét theo từng mã, từng phiên và từng ngày, không cố định danh sách ngày:
   - 09, 11, 13, 17/11/2026 đủ dữ liệu cho cả 30 mã VN30;
   - 06/11/2026 chỉ có Trade của ACB và BID;
@@ -71,6 +83,9 @@ Danh sách lấy từ `luat_hose.json` (`phien[].lenh`, `phien[].huy`, kế th�
   - SELL: giá khớp cuối cùng − 1 bước giá, tối thiểu bằng giá sàn.
   - Giá được tính bằng `gia_mtl_con_lai()`/`them_buoc()` của OrderTempo, xử lý đúng ngưỡng bước giá 10.000 và 50.000 VND.
 - Phần LO tiếp tục tham gia Hybrid Matching. Lệnh giữ nguyên order ID, loại lệnh gốc (MTL), lịch sử khớp và liên kết Ledger.
+- **Khôi phục sau restart (schema hiện có, không migration):**
+  - `order_type = MTL` lưu loại gốc; `limit_price` lưu giá chuyển đổi, có giá nghĩa là lệnh hiện là LO; sự kiện `MTL_CONVERTED` lưu giá khớp cuối và khối lượng còn lại; execution, Ledger và phần giữ chỗ (`reserve_price_vnd`) giữ nguyên trong DB.
+  - Khi khởi động, MTL đã nhận nhưng chưa kịp chốt (sự cố giữa lúc khớp và lúc chuyển) được chốt trước khi phát lại: hủy nếu chưa khớp, hoặc chuyển LO. Nếu bảng giá chưa được nạp lại, trần/sàn lấy theo giá giữ chỗ đã ghi lúc nhận lệnh.
 - Chuyển đổi được ghi thành sự kiện `MTL_CONVERTED`. Sổ lệnh hiển thị "MTL→LO <giá>".
 
 **Sổ lệnh và thông báo.**

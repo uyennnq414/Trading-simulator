@@ -261,11 +261,14 @@ class TradingTerminal:
         band_rule: dict[str, object],
         lot_size: int,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        prepare: Callable[[], bool] | None = None,
+        finish: Callable[[list[Execution]], None] | None = None,
     ) -> list[Execution]:
         async def execute_once() -> list[Execution]:
             return await self._matcher.execute_allocations(
                 allocations, price=price, oms=self._oms, liquidity=liquidity, execution_sink=execution_recorder,
                 tick_rule=tick_rule, band_rule=band_rule, lot_size=lot_size, clock=clock,
+                prepare=prepare, finish=finish,
             )
 
         return await execution_recorder.run_transaction(execute_once)

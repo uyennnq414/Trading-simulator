@@ -406,6 +406,26 @@ class LiquidityRepository:
             level.observed_at = observed_at.astimezone(UTC)
         self._session.flush()
 
+    def revoke_trade_liquidity(self, *, symbol: str, side: OrderSide, price: int, quantity: int) -> int:
+        """Remove up to ``quantity`` unreserved, unconsumed shares granted from recorded trades at one level.
+
+        Used after a historical auction so auction-derived liquidity is never consumed later. O(log n)."""
+        if quantity <= 0:
+            return 0
+        level = self._session.scalar(
+            select(MarketLiquidityPool).where(
+                *self._scope(), MarketLiquidityPool.symbol == symbol.upper(),
+                MarketLiquidityPool.side == side.value, MarketLiquidityPool.price == price,
+            ).with_for_update()
+        )
+        if level is None:
+            return 0
+        available = max(0, level.observed_quantity - level.reserved_quantity - level.consumed_quantity)
+        removed = min(quantity, available)
+        level.observed_quantity -= removed
+        self._session.flush()
+        return removed
+
     def levels(
         self, source: MarketDataSource, symbol: str, side: OrderSide
     ) -> tuple[MarketLiquidityPool, ...]:

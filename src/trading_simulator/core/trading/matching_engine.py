@@ -263,20 +263,27 @@ class MatchingEngine:
         band_rule: dict[str, object],
         lot_size: int,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        prepare: Callable[[], bool] | None = None,
+        finish: Callable[[list[Execution]], None] | None = None,
     ) -> list[Execution]:
         """Historical periodic auction: execute pre-allocated quantities at the recorded auction price.
+
+        ``prepare`` (marker + liquidity) and ``finish`` (expiry, leftover removal) run inside the same recorder
+        transaction, so the whole auction step commits or rolls back as one unit.
 
         Allocation (priority, shared 20% cap, queue ahead) is decided by the caller; this reuses the pool
         reserve/consume and the ExecutionRecorder (OMS + Ledger in one transaction). O(a log n) for a allocations.
         """
         if liquidity.source != self.source.value:
             raise ConfigError("Auction execution liquidity belongs to another source.")
-        if not is_valid_tick(price, tick_rule) or not is_within_price_limits(price, band_rule):
+        if allocations and (not is_valid_tick(price, tick_rule) or not is_within_price_limits(price, band_rule)):
             raise ValueError(f"Recorded auction price {price} violates the active tick or price limits.")
         record_match = getattr(execution_sink, "record_match", None)
         if record_match is None:
             raise ConfigError("Auction execution requires the transactional execution recorder.")
         executions: list[Execution] = []
+        if prepare is not None and not prepare():
+            return executions
         for order_id, wanted in allocations:
             order = oms.get_order(order_id)
             if order is None or order.status not in {OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED}:
@@ -308,6 +315,8 @@ class MatchingEngine:
                     await liquidity.release(reservation.reservation_id)
             if recorded:
                 executions.append(execution)
+        if finish is not None:
+            finish(executions)
         return executions
 
     @staticmethod

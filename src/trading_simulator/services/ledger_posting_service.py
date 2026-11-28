@@ -1284,6 +1284,7 @@ class LedgerPostingService:
             return
 
     def _locked_balance(self, account_id: UUID) -> CashBalance:
+        self._session.flush()  # autoflush is off: keep pending changes before populate_existing re-reads
         balance = self._session.scalar(
             select(CashBalance)
             .where(CashBalance.account_id == account_id)
@@ -1305,6 +1306,7 @@ class LedgerPostingService:
         return balance
 
     def _locked_position(self, account_id: UUID, symbol: str) -> PortfolioPosition | None:
+        self._session.flush()  # autoflush is off: keep pending changes before populate_existing re-reads
         return self._session.scalar(
             select(PortfolioPosition)
             .where(

@@ -43,6 +43,7 @@ from trading_simulator.data.database.models import (
     MarketEventReceipt,
     Order,
     OrderEvent,
+    OrderReservation,
     PortfolioPosition,
     ScopedMarketSnapshotState,
     Security,
@@ -538,6 +539,7 @@ class SharedRuntime:
                     Security.security_type == "EQUITY", Security.is_active.is_(True),
                 )
             ))
+        self.restore_auction_state()
         if self._historical_execution_symbols:
             adapter.on_matching_event = self.process_historical_matching_event
             adapter.on_recovered = self.recover_historical_matching
@@ -854,8 +856,16 @@ class SharedRuntime:
                 return run
         return None
 
-    def _auction_allocations(self, rows, code: str, price: int, volume: int, cap: int, depth) -> list[tuple[UUID, int]]:
-        """HOSE periodic-auction priority: ATO/ATC orders first (time), then LO by price, then time.
+    def _auction_allocations(
+        self, rows, code: str, price: int, volume: int, cap: int, depth,
+        ceiling: int | None = None, floor: int | None = None,
+    ) -> list[tuple[UUID, int]]:
+        """HOSE periodic-auction priority (Quyết định 22/QĐ-HĐTV ngày 16/03/2026, Điều 22: price then time).
+
+        A buy ATO/ATC takes the price priority of the ceiling and a sell ATO/ATC that of the floor, then time:
+        ATO/ATC rank ahead of LO buy below ceiling / LO sell above floor; an LO buy at ceiling (sell at floor)
+        entered earlier ranks ahead of a later ATO/ATC, one entered later ranks behind; ATO/ATC of the same side
+        rank by entry time; LO rank by price then time.
 
         LO better than the auction price fills from the shared cap. LO at the auction price first waits for the
         visible same-side quantity at that price in the last auction-window quote (the Hybrid queue-ahead rule,
@@ -872,11 +882,15 @@ class SharedRuntime:
                     row.order_type == code or (row.limit_price is not None and (
                         row.limit_price >= price if buy else row.limit_price <= price)))
             ]
-            eligible.sort(key=lambda row: (
-                0 if row.order_type == code else 1,
-                0 if row.order_type == code else (-row.limit_price if buy else row.limit_price),
-                row.priority_timestamp, row.sequence_number,
-            ))
+            top = (ceiling if buy else floor)
+            if top is None:
+                top = 10**18 if buy else 0  # no official band loaded: ATO/ATC keep the best price level
+
+            def effective(row) -> int:
+                level = top if row.order_type == code else row.limit_price
+                return -level if buy else level
+
+            eligible.sort(key=lambda row: (effective(row), row.priority_timestamp, row.sequence_number))
             cap_left, market_left = cap, volume
             for row in eligible:
                 if cap_left <= 0 or market_left <= 0:
@@ -942,86 +956,149 @@ class SharedRuntime:
             if not rows:
                 continue
             claim_key = f"auction:{scope_id}:{historical.trading_date.isoformat()}:{symbol}:{code}"
-            allocations = self._auction_allocations(rows, code, price, volume, cap, depth) if cap > 0 else []
-            with self._session_factory() as session:
-                def claim(tx: Session) -> bool:
-                    if tx.get(IdempotencyRecord, claim_key) is not None:
-                        return False  # replay after restart: this auction was already executed for the scope
-                    scope = tx.get(SimulationSession, scope_id)
-                    if scope is None or scope.status != "ACTIVE":
-                        return False
-                    tx.add(IdempotencyRecord(
-                        idempotency_key=claim_key, operation="HISTORICAL_AUCTION", resource_id=scope_id, created_at=at,
-                        response_payload={"symbol": symbol, "session": code, "price": price, "volume": volume,
-                                          "shared_cap": cap, "source_reference": run["source_reference"]},
-                    ))
-                    if allocations:
-                        repository = LiquidityRepository(tx, scope_id, runtime.source)
-                        by_counter: dict[OrderSide, int] = {}
-                        sides = {row.order_id: OrderSide(row.side) for row in rows}
-                        for order_id, quantity in allocations:
-                            counter = OrderSide.SELL if sides[order_id] == OrderSide.BUY else OrderSide.BUY
-                            by_counter[counter] = by_counter.get(counter, 0) + quantity
-                        for counter, quantity in by_counter.items():
-                            repository.grant_trade_liquidity(
-                                symbol=symbol, side=counter, price=price, quantity=quantity, observed_at=at,
-                            )
-                    return True
-                claimed = run_idempotent_transaction(session, claim)
-            if claimed and allocations:
-                await self._run_auction_fills(runtime, symbol, scope_id, allocations, price, rules, band, at)
-            self._expire_auction_orders(runtime, symbol, scope_id, code, end, at)
+            bound = lambda key: band.get(key) if band and type(band.get(key)) is int else None  # noqa: E731
+            allocations = self._auction_allocations(
+                rows, code, price, volume, cap, depth, ceiling=bound("ceiling"), floor=bound("floor"),
+            ) if cap > 0 else []
+            await self._settle_auction_scope(
+                runtime, run, scope_id, claim_key, rows, allocations, cap, price, rules, band, code, end, at,
+            )
 
-    async def _run_auction_fills(self, runtime, symbol, scope_id, allocations, price, rules, band, at) -> None:
+    async def _settle_auction_scope(
+        self, runtime, run: dict, scope_id: UUID, claim_key: str, rows, allocations, cap: int, price: int,
+        rules, band, code: str, end: datetime, at: datetime,
+    ) -> None:
+        """One atomic DB transaction per simulation scope: processed-auction marker, temporary auction liquidity,
+        executions with OMS/Ledger/Portfolio/Settlement postings, expiry of unfilled ATO/ATC, and removal of any
+        auction liquidity left unconsumed. A restart that replays the auction prints finds the marker and skips;
+        a failure rolls everything back together (nothing half-applied)."""
+        symbol = run["symbol"]
+        sides = {row.order_id: OrderSide(row.side) for row in rows}
+        granted: dict[OrderSide, int] = {}
+        for order_id, quantity in allocations:
+            counter = OrderSide.SELL if sides[order_id] == OrderSide.BUY else OrderSide.BUY
+            granted[counter] = granted.get(counter, 0) + quantity
+        expired: list[UUID] = []
         async with runtime.symbol_lock(symbol):
             with self._session_factory() as session:
                 oms = OrderManagementSystem()
-                orders = session.scalars(select(Order).where(Order.order_id.in_([oid for oid, _ in allocations]))).all()
-                for order in orders:
+                for order in session.scalars(select(Order).where(Order.order_id.in_([row.order_id for row in rows]))):
                     if order.status in _OPEN_STATES:
                         oms.restore_order(_managed_order(order))
                 session.commit()
+                repository = LiquidityRepository(session, scope_id, runtime.source)
+
+                def prepare() -> bool:
+                    if session.get(IdempotencyRecord, claim_key) is not None:
+                        return False  # already processed for this scope (replay after restart)
+                    scope = session.get(SimulationSession, scope_id)
+                    if scope is None or scope.status != "ACTIVE":
+                        return False
+                    session.add(IdempotencyRecord(
+                        idempotency_key=claim_key, operation="HISTORICAL_AUCTION", resource_id=scope_id, created_at=at,
+                        response_payload={"symbol": symbol, "session": code, "price": price, "volume": run["volume"],
+                                          "shared_cap": cap, "source_reference": run["source_reference"]},
+                    ))
+                    for counter, quantity in granted.items():
+                        repository.grant_trade_liquidity(
+                            symbol=symbol, side=counter, price=price, quantity=quantity, observed_at=at,
+                        )
+                    return True
+
+                def finish(executions) -> None:
+                    used: dict[OrderSide, int] = {}
+                    for execution in executions:
+                        counter = OrderSide.SELL if sides[execution.order_id] == OrderSide.BUY else OrderSide.BUY
+                        used[counter] = used.get(counter, 0) + execution.quantity
+                    for counter, quantity in granted.items():
+                        leftover = quantity - used.get(counter, 0)
+                        if leftover > 0:
+                            # Auction prints are never reused: unconsumed auction liquidity does not stay in the pool.
+                            repository.revoke_trade_liquidity(symbol=symbol, side=counter, price=price, quantity=leftover)
+                    expired.clear()
+                    expired.extend(self._expire_auction_orders_tx(session, runtime, symbol, scope_id, code, end, at))
+
                 liquidity = self.liquidity_pool(session, runtime.source, scope_id)
                 terminal = TradingTerminal(oms=oms, validator=OrderValidator(ExchangeRuleEngine(session)), source=runtime.source)
                 trader = TradingService(session, terminal, posting_service=LedgerPostingService(session, clock=lambda: at))
                 try:
                     await trader.execute_auction(
-                        allocations, price=price, liquidity=liquidity, tick_rule=rules["TICK"].rule_value,
-                        band_rule=band, lot_size=100, clock=lambda: at,
+                        allocations, price=price, liquidity=liquidity,
+                        tick_rule=rules["TICK"].rule_value if rules else {}, band_rule=band or {},
+                        lot_size=100, clock=lambda: at, prepare=prepare, finish=finish,
                     )
                 except Exception:
-                    logging.getLogger(__name__).exception("Historical auction execution failed for %s", symbol)
-            for order_id, _ in allocations:
-                runtime.oms.discard_order(order_id)
+                    expired.clear()
+                    self._auction_done.discard((symbol, code))  # nothing committed: a replay may process it again
+                    logging.getLogger(__name__).exception("Historical auction processing failed for %s %s", symbol, code)
+            for row in rows:
+                runtime.oms.discard_order(row.order_id)
 
-    def _expire_auction_orders(self, runtime, symbol: str, scope_id: UUID, code: str, end: datetime, at: datetime) -> None:
-        """Cancel the unfilled part of ATO/ATC orders after their auction and release the reserved assets.
-        LO orders stay in the book (continuous session after ATO; session close after ATC)."""
+    def _expire_auction_orders_tx(
+        self, tx: Session, runtime, symbol: str, scope_id: UUID, code: str, end: datetime, at: datetime,
+    ) -> list[UUID]:
+        """Inside the auction transaction: unfilled ATO/ATC orders expire and release their reserved assets.
+        LO orders stay: after ATO they continue in the continuous session, after ATC they expire at end of day."""
         from trading_simulator.core.finance.cash_reservation import CashReservationService
 
+        orders = tx.scalars(
+            select(Order).join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+            .where(SimulationAccount.simulation_session_id == scope_id, Order.symbol == symbol,
+                   Order.order_type == code, Order.status.in_(_OPEN_STATES), Order.priority_timestamp < end)
+        ).all()
+        expired = []
+        for order in orders:
+            remaining = order.quantity - order.executed_quantity
+            CashReservationService(tx).release_order(order.order_id)
+            order.status = OrderStatus.EXPIRED.value
+            tx.add(OrderEvent(
+                order_id=order.order_id, idempotency_key=f"auction-expire:{order.order_id}",
+                event_type="EXPIRED", occurred_at=at,
+                payload={"reason": f"{code}_UNFILLED_AFTER_AUCTION", "cancelled_quantity": remaining},
+            ))
+            finish_matching_order(tx, order.order_id, runtime.source, symbol, at=at)
+            expired.append(order.order_id)
+        tx.flush()
+        return expired
+
+    def restore_auction_state(self) -> None:
+        """After a restart that resumes an active simulation past an auction window: auctions with a durable
+        marker of an ACTIVE scope for the configured day are already processed. A new simulation of the same day
+        (clock back at 09:00) or markers of archived scopes never close an auction."""
+        if self.historical is None:
+            return
+        day = self.historical.trading_date.isoformat()
+        now = self.historical.now()
+        passed = {code for code, (_, end) in self._auction_windows.items() if now >= end}
+        if not passed:
+            return
         with self._session_factory() as session:
-            def expire(tx: Session) -> list[UUID]:
-                orders = tx.scalars(
-                    select(Order).join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
-                    .where(SimulationAccount.simulation_session_id == scope_id, Order.symbol == symbol,
-                           Order.order_type == code, Order.status.in_(_OPEN_STATES), Order.priority_timestamp < end)
-                    .with_for_update()
-                ).all()
-                expired = []
-                for order in orders:
-                    remaining = order.quantity - order.executed_quantity
-                    CashReservationService(tx).release_order(order.order_id)
-                    order.status = OrderStatus.EXPIRED.value
-                    tx.add(OrderEvent(
-                        order_id=order.order_id, idempotency_key=f"auction-expire:{order.order_id}",
-                        event_type="EXPIRED", occurred_at=at,
-                        payload={"reason": f"{code}_UNFILLED_AFTER_AUCTION", "cancelled_quantity": remaining},
-                    ))
-                    finish_matching_order(tx, order.order_id, runtime.source, symbol, at=at)
-                    expired.append(order.order_id)
-                return expired
-            for order_id in run_idempotent_transaction(session, expire):
-                runtime.oms.discard_order(order_id)
+            active = {str(scope) for scope in session.scalars(
+                select(SimulationSession.simulation_session_id).where(SimulationSession.status == "ACTIVE"))}
+            for key in session.scalars(select(IdempotencyRecord.idempotency_key).where(
+                IdempotencyRecord.operation == "HISTORICAL_AUCTION",
+                IdempotencyRecord.idempotency_key.like(f"auction:%:{day}:%"),
+            )):
+                parts = key.split(":")
+                if len(parts) == 5 and parts[1] in active and parts[4] in passed:
+                    self._auction_done.add((parts[3], parts[4]))
+            session.rollback()
+
+    async def finalize_pending_mtl(self, source: MarketDataSource | str) -> int:
+        """After a restart: an MTL accepted but not finalized (crash between its immediate match and conversion)
+        is finalized before any new market event, so it never rests as an unpriced market order."""
+        with self._session_factory() as session:
+            pending = session.execute(
+                select(Order.symbol, SimulationAccount.simulation_session_id).distinct()
+                .join(SimulationAccount, SimulationAccount.account_id == Order.account_id)
+                .where(Order.order_type == OrderType.MTL.value, Order.limit_price.is_(None),
+                       Order.status.in_(_OPEN_STATES))
+            ).all()
+            session.rollback()
+        changed = 0
+        for symbol, scope_id in pending:
+            changed += await self.finalize_mtl_orders(source, symbol, simulation_session_id=scope_id)
+        return changed
 
     async def finalize_mtl_orders(
         self, source: MarketDataSource | str, symbol: str, *, simulation_session_id: UUID,
@@ -1060,13 +1137,28 @@ class SharedRuntime:
                             finish_matching_order(tx, order.order_id, runtime.source, normalized, at=at)
                             done.append(order.order_id)
                             continue
+                        # The immediate match walks contra levels best-first and records every fill at the same
+                        # clock time, so the order's own last fill is the furthest level reached at the latest time:
+                        # the highest price for a BUY, the lowest for a SELL (execution IDs are random UUIDs).
+                        last_time = tx.scalar(
+                            select(func.max(ExecutionRecord.executed_at)).where(ExecutionRecord.order_id == order.order_id)
+                        )
+                        furthest = func.max if order.side == OrderSide.BUY.value else func.min
                         last_price = tx.scalar(
-                            select(ExecutionRecord.price).where(ExecutionRecord.order_id == order.order_id)
-                            .order_by(ExecutionRecord.executed_at.desc(), ExecutionRecord.execution_id.desc()).limit(1)
+                            select(furthest(ExecutionRecord.price)).where(
+                                ExecutionRecord.order_id == order.order_id, ExecutionRecord.executed_at == last_time)
                         )
                         band = runtime.market_state.confirmed_price_band(normalized)
                         ceiling = band.ceiling if band is not None else None
                         floor = band.floor if band is not None else None
+                        reserved_at = tx.scalar(select(OrderReservation.reserve_price_vnd).where(
+                            OrderReservation.order_id == order.order_id))
+                        # After a restart the band may not be replayed yet: the reservation holds the day's ceiling
+                        # (BUY) / floor (SELL) captured at acceptance.
+                        if order.side == OrderSide.BUY.value and ceiling is None:
+                            ceiling = reserved_at
+                        if order.side == OrderSide.SELL.value and floor is None:
+                            floor = reserved_at
                         side = H.MUA if order.side == OrderSide.BUY.value else H.BAN
                         new_price = H.gia_mtl_con_lai(int(last_price), side, ceiling, floor)
                         account = tx.get(SimulationAccount, order.account_id)

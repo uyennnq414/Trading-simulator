@@ -85,6 +85,8 @@ Cả ba trang có chuông thông báo và toast.
 
 - Lệnh BUY LO giữ chỗ tiền theo giá đặt. BUY ATO/ATC/MTL giữ chỗ theo giá trần, phần dư được giải phóng sau khi khớp.
 - ATO/ATC khớp tại giá khớp định kỳ thực tế. Phần chưa khớp tự hủy.
+- LO chưa khớp sau ATO tiếp tục vào phiên liên tục. Mọi lệnh còn mở lúc kết thúc ngày, kể cả LO sau ATC, hết hiệu lực và được giải phóng giữ chỗ.
+- Phiên định kỳ ưu tiên giá rồi thời gian (Quyết định 22/QĐ-HĐTV ngày 16/03/2026, Điều 22). ATO/ATC mang mức giá trần (mua) hoặc giá sàn (bán), nên LO giá trần/sàn nhập trước được khớp trước ATO/ATC nhập sau.
 - MTL khớp ngay từ giá đối ứng tốt nhất; phần còn lại chuyển thành LO.
 - Thiếu dữ liệu bắt buộc thì nút đặt lệnh bị khóa kèm lý do; dữ liệu vẫn xem được.
 - Đây là mô phỏng trên dữ liệu đã ghi lại: thị trường không phản ứng với lệnh của người dùng.

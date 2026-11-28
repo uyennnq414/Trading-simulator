@@ -67,11 +67,14 @@ class TradingService:
         band_rule: dict[str, object],
         lot_size: int,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        prepare: Callable[[], bool] | None = None,
+        finish: Callable[[list[Execution]], None] | None = None,
     ) -> list[Execution]:
         """Historical ATO/ATC fills with the same OMS, liquidity, execution and ledger path as matching."""
         return await self._terminal.execute_allocations(
             allocations, price=price, liquidity=liquidity, execution_recorder=self._recorder,
             tick_rule=tick_rule, band_rule=band_rule, lot_size=lot_size, clock=clock,
+            prepare=prepare, finish=finish,
         )
 
     def settle_due(self, *, as_of: date, page_size: int = 100) -> int:

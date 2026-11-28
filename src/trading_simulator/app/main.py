@@ -129,6 +129,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if historical and not read_only_startup:
         historical_adapter = app.state.historical_adapter
         runtime.configure_historical(historical_adapter)
+        # Restart recovery: an accepted MTL that was not yet finalized becomes LO or is cancelled before playback.
+        try:
+            await runtime.finalize_pending_mtl(HISTORICAL_SOURCE)
+        except Exception:
+            logging.getLogger(__name__).exception("MTL restart recovery unavailable")
 
         async def close_historical_orders(at: datetime) -> None:
             def close() -> None:

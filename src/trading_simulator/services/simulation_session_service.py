@@ -162,9 +162,11 @@ class SimulationSessionService:
         return self._view(current, account_ids=(account_id,))
 
     def close_orders(self, session_id: UUID, *, at: datetime) -> int:
+        """End of the historical trading day: every order still open (LO left after ATC included) expires and its
+        reserved cash/securities are released (status EXPIRED, reason END_OF_DAY)."""
         def close(_: Session) -> int:
             self._record_clock(session_id, at)
-            return self._archive_open_orders(session_id, at)
+            return self._archive_open_orders(session_id, at, end_of_day=True)
         return run_idempotent_transaction(self._session, close)
 
     def save_historical_clock(self, session_id: UUID, at: datetime) -> None:
@@ -215,7 +217,7 @@ class SimulationSessionService:
             raise ConfigError("ACTIVE_SESSION_OWNER_CONTEXT_REQUIRED")
         return self._view(sessions[0]) if sessions else None
 
-    def _archive_open_orders(self, simulation_session_id: UUID, archived_at: datetime) -> int:
+    def _archive_open_orders(self, simulation_session_id: UUID, archived_at: datetime, *, end_of_day: bool = False) -> int:
         """Cancel and release open-order holds in bounded pages; O(N) rows, O(B) memory."""
         cursor: UUID | None = None
         cancelled = 0
@@ -304,17 +306,17 @@ class SimulationSessionService:
                 reservation.fee_reserved_vnd = 0
                 reservation.status = "RELEASED"
                 cancelled_quantity = order.quantity - order.executed_quantity
-                order.status = "CANCELED"
+                order.status = "EXPIRED" if end_of_day else "CANCELED"
                 self._session.add(
                     OrderEvent(
                         order_id=order.order_id,
                         idempotency_key=(
-                            f"session-archive:{simulation_session_id}:{order.order_id}"
+                            f"{'end-of-day' if end_of_day else 'session-archive'}:{simulation_session_id}:{order.order_id}"
                         ),
-                        event_type="CANCELED",
+                        event_type="EXPIRED" if end_of_day else "CANCELED",
                         occurred_at=archived_at,
                         payload={
-                            "reason": "SESSION_ARCHIVED",
+                            "reason": "END_OF_DAY" if end_of_day else "SESSION_ARCHIVED",
                             "cancelled_quantity": cancelled_quantity,
                         },
                     )

@@ -748,6 +748,10 @@ def _order_notifications(session: Session, account_id: UUID, source: str, view_r
             title = "Tự hủy khi đóng phiên" if auto else "Hủy lệnh thành công"
             base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
                         reason="Phiên giao dịch kết thúc hoặc phiên mô phỏng được thay thế." if auto else None)
+        elif event.event_type == "EXPIRED" and payload.get("reason") == "END_OF_DAY":
+            kind, title = "ORDER_AUTO_CANCELED", "Hết hiệu lực cuối ngày"
+            base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
+                        reason="Lệnh chưa khớp hết hiệu lực khi kết thúc ngày giao dịch; tài sản giữ chỗ đã được giải phóng.")
         elif event.event_type == "EXPIRED":
             kind, title = "ORDER_AUCTION_EXPIRED", "Hủy phần chưa khớp sau phiên định kỳ"
             base.update(quantity=payload.get("cancelled_quantity"), remaining=0,
