@@ -151,7 +151,6 @@ def _await_switch(client: BackendClient, pending: dict) -> None:
         st.code(tail, language="text")
 
 
-@st.fragment(run_every=1.0)
 def _historical_controls(client: BackendClient) -> None:
     """Đồng hồ và nút điều khiển: tự làm mới mỗi giây; bấm nút chỉ chạy lại khối này, không chạy lại cả trang."""
     client.begin_render()  # đọc trạng thái mới, không dùng lại dữ liệu đã cache của lần chạy cả trang
@@ -199,7 +198,8 @@ def _historical_controls(client: BackendClient) -> None:
         response = client.post("/simulation/sessions/clock", json_body={"action": action, "speed": speed})
         if response.ok and isinstance(response.data, dict):
             st.session_state["historical_clock_notice"] = response.data.get("settlement_status")
-            st.rerun(scope="fragment")
+            # Play/Pause changes whether the page auto-refreshes: one quick full run applies that.
+            st.rerun(scope="fragment" if action == "play" and phase == "RUNNING" else "app")
         else:
             st.warning("Thao tác chưa khả dụng cho phiên đang xem (cần phiên mô phỏng có ghi nghiệp vụ).")
     notice = st.session_state.pop("historical_clock_notice", None)
@@ -208,6 +208,8 @@ def _historical_controls(client: BackendClient) -> None:
                  "SETTLED": "Đã xử lý nghĩa vụ đến hạn T+2."}.get(notice, "Chưa thể hoàn tất thanh toán."))
     if session_data.get("playback_reason"):
         st.warning("Đọc dữ liệu bị gián đoạn. Trang đang giữ mốc đã đọc; mở lại phiên để tiếp tục.")
+    if st.session_state.get("mw_auto_refresh") and phase != "RUNNING":
+        st.rerun()  # playback ended or paused elsewhere: stop the background refresh with one full run
 
 
 def _render_historical_market(client: BackendClient) -> None:
@@ -218,13 +220,17 @@ def _render_historical_market(client: BackendClient) -> None:
     session = client.get("/market/sessions")
     session_data = session.data if session.ok and isinstance(session.data, dict) else {}
     st.session_state["frontend_market_sessions"] = session_data
+    # Background refresh only while the simulated clock plays; paused/ready/completed pages stay idle so page
+    # switches and clicks never wait behind a refresh run.
+    running = session_data.get("state") == "RUNNING"
+    st.session_state["mw_auto_refresh"] = running
     with st.container(key="card_mw_controls"):
         bar, switch_col = st.columns([8.25, 1.9], vertical_alignment="center")
         with bar:
-            _historical_controls(client)
+            st.fragment(_historical_controls, run_every=1.0 if running else None)(client)
         with switch_col:
             _render_source_controls(client, historical=True, session_data=session_data)
-    _historical_live(client)
+    st.fragment(_historical_live, run_every=3.0 if running else None)(client)
     st.write("")
     below = st.tabs(["Sổ lệnh & tài khoản", "Quy tắc sàn", "Tổng hợp cuối ngày"])
     with below[0]:
@@ -266,7 +272,6 @@ def escape_text(value: object) -> str:
     return escape(str(value))
 
 
-@st.fragment(run_every=3.0)
 def _historical_live(client: BackendClient) -> None:
     """Chỉ số và bảng giá tự làm mới mỗi 3 giây trong khi đồng hồ mô phỏng đang phát."""
     client.begin_render()  # đọc bảng giá mới, không dùng lại dữ liệu đã cache của lần chạy cả trang

@@ -18,7 +18,9 @@ from trading_simulator.api.routes.trading_routes import router as trading_router
 from trading_simulator.app.pages.settings import router as settings_router
 from trading_simulator.config.logging_config import configure_logging
 from trading_simulator.config.settings import ConfigError, get_settings
-from trading_simulator.data.database.connection import SessionFactory
+from trading_simulator.data.database.connection import (
+    SessionFactory, mark_read_only_request, reset_read_only_request,
+)
 from trading_simulator.services.settlement_scheduler import SettlementScheduler
 from trading_simulator.services.simulation_session_service import SimulationSessionService
 from trading_simulator.services.shared_runtime import SharedRuntime
@@ -205,6 +207,26 @@ app = FastAPI(
     description="Simulated Vietnamese equity trading; no real orders are submitted.",
     lifespan=lifespan,
 )
+
+
+class _ReadOnlyRequests:
+    """GET/HEAD requests read a consistent SQLite WAL snapshot without the write lock (see connection.py)."""
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.inner(scope, receive, send)
+            return
+        token = mark_read_only_request(scope.get("method") in {"GET", "HEAD"})
+        try:
+            await self.inner(scope, receive, send)
+        finally:
+            reset_read_only_request(token)
+
+
+app.add_middleware(_ReadOnlyRequests)
 app.include_router(settings_router)
 app.include_router(market_router)
 app.include_router(portfolio_router)

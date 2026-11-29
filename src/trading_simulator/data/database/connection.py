@@ -18,6 +18,19 @@ from trading_simulator.config.settings import ConfigError, get_settings
 _T = TypeVar("_T")
 _BUSY_RETRY_DELAYS = (0.1, 0.2, 0.4)
 _FULL_TRANSACTION_RETRY = ContextVar("full_sqlite_transaction_retry", default=False)
+# Set for read-only HTTP requests (GET/HEAD). Their transactions read a WAL snapshot with a plain (deferred)
+# BEGIN instead of taking the write lock, so page loads never queue behind playback/matching writes.
+# Explicit write units (run_idempotent_transaction & co.) still use BEGIN IMMEDIATE.
+_READ_ONLY_REQUEST = ContextVar("read_only_http_request", default=False)
+
+
+def mark_read_only_request(read_only: bool):
+    """Return a token for reset_read_only_request(); used by the HTTP middleware."""
+    return _READ_ONLY_REQUEST.set(read_only)
+
+
+def reset_read_only_request(token) -> None:
+    _READ_ONLY_REQUEST.reset(token)
 
 
 def build_engine(database_url: str | None = None) -> Engine:
@@ -48,6 +61,9 @@ def build_engine(database_url: str | None = None) -> Engine:
 
     @event.listens_for(engine, "begin")
     def serialize_sqlite_transactions(connection) -> None:
+        if _READ_ONLY_REQUEST.get() and not _FULL_TRANSACTION_RETRY.get():
+            connection.exec_driver_sql("BEGIN")
+            return
         if _FULL_TRANSACTION_RETRY.get():
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             return
