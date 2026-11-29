@@ -43,7 +43,7 @@ Database đã có thì được giữ nguyên.
 Mở [http://127.0.0.1:8501](http://127.0.0.1:8501).
 
 - Trong Market Watch, nhấn **Phát** để chạy đồng hồ từ 09:00, chọn tốc độ x1/x5/x10.
-- Nút **Đổi ngày mô phỏng** mở phiên mới cho ngày khác; ứng dụng tự khởi động lại sau 10–20 giây.
+- Nút **Đổi ngày mô phỏng** mở phiên mới cho ngày khác: chỉ máy chủ dữ liệu (FastAPI) khởi động lại, trang giữ kết nối và tự chuyển sang ngày mới sau vài giây.
 - Mở lại cùng ngày mà không có `--confirm-switch` thì phiên cũ được tiếp tục.
 
 ## Dữ liệu demo

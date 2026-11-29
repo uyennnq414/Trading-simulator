@@ -1,5 +1,8 @@
 """Restart the local app with another historical day from the UI (Historical Replay is the only mode).
 
+Only FastAPI is restarted (``start.py --restart-backend``); the running Streamlit stays connected and reloads
+once the backend serves the new day. A full stop/start is the fallback when that is not possible.
+
 The FastAPI lifespan configures the market source, the historical clock and the
 simulation session at startup. Rather than re-wiring those objects inside a
 running process, the UI launches a detached helper (this file run as a script)
@@ -81,7 +84,14 @@ def _main(argv: list[str]) -> int:
         # Re-launch as the worker and exit, leaving the worker without a live parent.
         _spawn([python, str(Path(__file__).resolve()), "work", python, *args])
         return 0
-    time.sleep(2.0)  # let the UI finish its response
+    time.sleep(1.0)  # let the UI finish its response
+    # Preferred: restart FastAPI only. Streamlit keeps running, so the page never shows "Connection error";
+    # it waits for the backend of the new day and reloads by itself.
+    _log("Khởi động lại FastAPI: start.py --restart-backend " + " ".join(args))
+    quick = subprocess.run([python, "start.py", "--restart-backend", *args], cwd=PROJECT_ROOT, check=False)
+    _log(f"start.py --restart-backend kết thúc với mã {quick.returncode}")
+    if quick.returncode == 0:
+        return 0
     _log("Dừng ứng dụng hiện tại: stop.py")
     stopped = subprocess.run([python, "stop.py"], cwd=PROJECT_ROOT, check=False)
     _log(f"stop.py kết thúc với mã {stopped.returncode}")

@@ -99,29 +99,56 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
         else:
             st.caption("Chưa tìm thấy dữ liệu lịch sử trong data/market_data. Chạy python setup.py để cài 6 ngày demo.")
         st.caption("Phiên mới có 1.000.000.000 VND ảo. Lệnh đang chờ của phiên cũ sẽ bị hủy, lịch sử và nghĩa vụ đã phát sinh được giữ nguyên. "
-                   "Ứng dụng khởi động lại khoảng 10–20 giây rồi tự kết nối lại.")
+                   "Máy chủ dữ liệu khởi động lại vài giây; trang giữ nguyên kết nối và tự chuyển sang phiên mới.")
         if st.button("Mở phiên mới", type="primary", use_container_width=True, key="switch_apply", disabled=day is None):
             try:
                 schedule_restart(start_arguments(source, day=day, new_session=True))
             except (RuntimeError, ValueError, OSError) as exc:
                 st.error(str(exc))
             else:
-                st.session_state["switch_pending"] = monotonic()
-    started = st.session_state.get("switch_pending")
-    if isinstance(started, (int, float)):
-        if monotonic() - started < 60:
-            st.info("Đang khởi động lại với cấu hình mới… Trang sẽ tự kết nối lại sau 10–20 giây.")
-        else:
-            st.session_state.pop("switch_pending", None)
-            tail = ""
-            try:
-                tail = "\n".join(LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
-            except OSError:
-                pass
-            st.warning("Chưa khởi động lại được với cấu hình mới. Có thể dừng bằng `python stop.py` rồi chạy `start.py` "
-                       "với ngày mong muốn. Nhật ký: `.local/runtime-switch.log`.")
-            if tail:
-                st.code(tail, language="text")
+                previous = (st.session_state.get("frontend_current_session") or {}).get("simulation_session_id")
+                st.session_state["switch_pending"] = {
+                    "day": day.isoformat() if day else None, "started": monotonic(), "previous_session": previous,
+                }
+                st.rerun()
+
+
+@st.fragment(run_every=1.0)
+def _await_switch(client: BackendClient, pending: dict) -> None:
+    """Đổi ngày mà không mất kết nối: chỉ backend khởi động lại, trang chờ tại chỗ rồi tự nạp lại phiên mới."""
+    client.begin_render()
+    elapsed = monotonic() - float(pending.get("started") or 0)
+    day = pending.get("day")
+    label = date.fromisoformat(day).strftime("%d/%m/%Y") if day else ""
+    market = client.get("/market/sessions") if elapsed > 2 else None
+    data = market.data if market is not None and market.ok and isinstance(market.data, dict) else {}
+    ready = bool(data) and data.get("trading_date") == day
+    if ready:
+        # The new backend opens a new simulation: wait until the active session is no longer the previous one.
+        current = client.get("/simulation/sessions/current")
+        ready = current.ok and isinstance(current.data, dict) and current.data.get("status") == "ACTIVE" and (
+            current.data.get("simulation_session_id") != pending.get("previous_session"))
+    if ready:
+        # New backend, new simulation: start the page state fresh (account, session, dialogs), like a first visit.
+        st.session_state.clear()
+        st.rerun()
+    if elapsed < 90:
+        st.markdown(
+            f"<div class='mw-ready'><b>Đang mở phiên mô phỏng mới {escape_text(label)}…</b> "
+            f"Máy chủ dữ liệu đang khởi động lại ({int(elapsed)} giây); trang sẽ tự chuyển khi sẵn sàng.</div>",
+            unsafe_allow_html=True,
+        )
+        return
+    st.session_state.pop("switch_pending", None)
+    tail = ""
+    try:
+        tail = "\n".join(LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
+    except OSError:
+        pass
+    st.warning("Chưa mở được phiên mới. Có thể dừng bằng `python stop.py` rồi chạy `start.py` với ngày mong muốn. "
+               "Nhật ký: `.local/runtime-switch.log`.")
+    if tail:
+        st.code(tail, language="text")
 
 
 @st.fragment(run_every=1.0)
@@ -184,6 +211,10 @@ def _historical_controls(client: BackendClient) -> None:
 
 
 def _render_historical_market(client: BackendClient) -> None:
+    pending = st.session_state.get("switch_pending")
+    if isinstance(pending, dict):
+        _await_switch(client, pending)
+        return
     session = client.get("/market/sessions")
     session_data = session.data if session.ok and isinstance(session.data, dict) else {}
     st.session_state["frontend_market_sessions"] = session_data

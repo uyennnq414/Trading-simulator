@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-from stop import pid_alive
+from stop import pid_alive, stop_entry
 
 
 ROOT = Path(__file__).resolve().parent
@@ -98,6 +98,8 @@ def main() -> int:
     parser.add_argument("--source", choices=("SQLITE_HISTORICAL",), default="SQLITE_HISTORICAL")
     parser.add_argument("--historical-at", help="Mốc lịch sử ISO 8601 có múi giờ, ví dụ 2026-11-13T10:00:00+07:00.")
     parser.add_argument("--confirm-switch", action="store_true", help="Xác nhận lưu trữ phiên hiện tại và mở phiên CASH mới.")
+    parser.add_argument("--restart-backend", action="store_true",
+                        help="Chỉ khởi động lại FastAPI (đổi ngày từ giao diện); Streamlit đang chạy được giữ nguyên.")
     args = parser.parse_args()
     if args.confirm_switch and (args.source is None or args.read_only_startup):
         parser.error("--confirm-switch cần --source và chế độ vận hành có ghi nghiệp vụ.")
@@ -122,19 +124,35 @@ def main() -> int:
     if not DATABASE.is_file():
         raise RuntimeError("Thiếu database SQLite. Với clone mới, chạy python setup.py --initialize-database.")
 
+    previous: dict = {}
     if STATE_FILE.is_file():
         try:
             previous = json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError("Không đọc được .local/runtime-processes.json; kiểm tra trước khi khởi động.") from exc
-        active = [entry for entry in (previous.get("backend"), previous.get("frontend")) if entry and pid_alive(int(entry["pid"]))]
+    frontend_entry = previous.get("frontend")
+    if args.restart_backend:
+        # Day switch from the UI: keep the running Streamlit (no "Connection error"), replace only FastAPI.
+        if not frontend_entry or not pid_alive(int(frontend_entry["pid"])):
+            raise RuntimeError("Streamlit chưa chạy; dùng python start.py để mở cả hai tiến trình.")
+        if previous.get("backend") and not stop_entry(previous["backend"]):
+            raise RuntimeError("Không dừng được FastAPI hiện tại; kiểm tra tiến trình.")
+        deadline = time.monotonic() + 30
+        while True:
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", 8000)) != 0:
+                    break
+            if time.monotonic() > deadline:
+                raise RuntimeError("Cổng 8000 chưa được giải phóng; chạy python stop.py rồi start.py.")
+            time.sleep(0.5)
+    else:
+        active = [entry for entry in (previous.get("backend"), frontend_entry) if entry and pid_alive(int(entry["pid"]))]
         if active:
             raise RuntimeError("Có tiến trình từ lần chạy trước còn hoạt động; chạy python stop.py trước.")
-
-    for port in (8000, 8501):
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                raise RuntimeError(f"Cổng {port} đang được sử dụng; kiểm tra tiến trình hiện có.")
+        for port in (8000, 8501):
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    raise RuntimeError(f"Cổng {port} đang được sử dụng; kiểm tra tiến trình hiện có.")
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -163,16 +181,21 @@ def main() -> int:
         "--client.showErrorDetails", "none",
     ]
     state: dict = {"backend": None, "frontend": None, "read_only_startup": read_only}
+    new_frontend = not args.restart_backend
     try:
         state["backend"], backend = spawn("backend", backend_args, env, STATE_DIR / "backend-console.log", STATE_DIR / "backend-console-error.log")
         wait_until_ready(backend, "http://127.0.0.1:8000/health", "FastAPI")
-        state["frontend"], frontend = spawn("frontend", frontend_args, env, STATE_DIR / "frontend-console.log", STATE_DIR / "frontend-console-error.log")
-        wait_until_ready(frontend, "http://127.0.0.1:8501/_stcore/health", "Streamlit")
+        if new_frontend:
+            state["frontend"], frontend = spawn("frontend", frontend_args, env, STATE_DIR / "frontend-console.log", STATE_DIR / "frontend-console-error.log")
+            wait_until_ready(frontend, "http://127.0.0.1:8501/_stcore/health", "Streamlit")
+        else:
+            state["frontend"] = frontend_entry
         temp_file = STATE_FILE.with_suffix(".tmp")
         temp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
         temp_file.replace(STATE_FILE)
     except BaseException:
-        terminate_new_process(state["frontend"])
+        if new_frontend:
+            terminate_new_process(state["frontend"])
         terminate_new_process(state["backend"])
         raise
 
