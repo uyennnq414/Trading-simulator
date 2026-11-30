@@ -89,7 +89,10 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
         current_day = date.fromisoformat(str(session_data.get("trading_date")))
     except ValueError:
         pass
-    with st.popover("Đổi ngày mô phỏng", icon=":material/event_repeat:", use_container_width=True):
+    if st.session_state.pop("_close_switch_popover", False):
+        st.session_state["switch_popover"] = False  # phiên mới đã mở: đóng bảng chọn (trước khi tạo widget)
+    with st.popover("Đổi ngày mô phỏng", icon=":material/event_repeat:", use_container_width=True,
+                    key="switch_popover", on_change="rerun"):
         st.markdown("**Mở phiên mô phỏng mới**")
         source = "SQLITE_HISTORICAL"
         days = []
@@ -128,6 +131,7 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                                        timeout=120)
             if switched.ok:
                 st.session_state.clear()
+                st.session_state["_close_switch_popover"] = True
                 st.rerun()
             if switched.status_code not in (404, 405):
                 st.error(f"Chưa mở được phiên mới ({switched.message or switched.status_code}).")
