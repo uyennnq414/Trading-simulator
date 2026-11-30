@@ -416,6 +416,14 @@ def _market_day() -> date | None:
         return None
 
 
+def _day_label(value: object) -> str:
+    """Daily bar label as dd/mm (Vietnamese order)."""
+    try:
+        return date.fromisoformat(str(value)[:10].replace("/", "-")).strftime("%d/%m")
+    except ValueError:
+        return str(value)[-5:]
+
+
 def _stock_chart(client: BackendClient, row: dict[str, Any]) -> None:
     symbol = row["symbol"]
     choice = st.segmented_control("Khung", ["Trong ngày", "1 tháng (1D)"], default="Trong ngày",
@@ -462,9 +470,19 @@ def _stock_chart(client: BackendClient, row: dict[str, Any]) -> None:
             st.markdown("<div class='mw-empty'>Chưa có dữ liệu OHLCV ngày trong khoảng một tháng đến ngày mô phỏng.</div>",
                         unsafe_allow_html=True)
             return
-        bars = pd.DataFrame([{k: float(p[k]) for k in ("open", "high", "low", "close", "volume")} for p in points])
-        _candles([str(p["trading_date"])[-5:] for p in points], bars, ref=None)
-        st.caption(f"{len(points)} phiên có dữ liệu ngày trong một tháng gần nhất (dữ liệu ngày của phiên đang phát có sau 15:00).")
+        rows = [{k: float(p[k]) for k in ("open", "high", "low", "close", "volume")} for p in points]
+        labels = [_day_label(p["trading_date"]) for p in points]
+        # The playing day has no daily bar before 15:00: show a provisional candle built from the session so far.
+        today = day.strftime("%d/%m") if day else None
+        live = [_dec(row.get(key)) for key in ("open_price", "high_price", "low_price", "last_price")]
+        provisional = today is not None and today not in labels and all(value is not None for value in live)
+        if provisional:
+            rows.append(dict(zip(("open", "high", "low", "close"), map(float, live)),
+                             volume=float(_dec(row.get("session_volume")) or 0)))
+            labels.append(f"{today}*")
+        _candles(labels, pd.DataFrame(rows), ref=None)
+        note = f" {today}* là nến tạm tính của ngày đang phát, tới mốc mô phỏng hiện tại." if provisional else ""
+        st.caption(f"{len(points)} phiên có dữ liệu ngày trong một tháng gần nhất (bộ demo chỉ có các ngày đã thu thập).{note}")
 
 
 def _candles(labels: list[str], bars: pd.DataFrame, *, ref: Decimal | None) -> None:
