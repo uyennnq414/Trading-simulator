@@ -29,6 +29,9 @@ DEMO_ARCHIVES = (
     # 1-month chart. Newer days: collect.py history / thu_bieu_do_thang.bat.
     "2026-11-27_supplement_ssi_bundle.sqlite",
 )
+# Demo days removed from the package (thin data: 04/11 no Trade, 06/11 Trade of 2 symbols only). An earlier install
+# left them in data/market_data, where the app still lists them: move them to data/retired_demo (not read by the app).
+RETIRED_DEMO = ("2026-11-04.sqlite", "2026-11-06.sqlite")
 
 
 def run(command: list[str], *, cwd: Path = ROOT, check: bool = True) -> subprocess.CompletedProcess:
@@ -156,6 +159,19 @@ def install_historical_demo() -> bool:
         raise RuntimeError("Bộ dữ liệu lịch sử đi kèm thiếu file. Hãy giải nén lại ZIP đầy đủ.")
     directory = ROOT / "data" / "market_data"
     directory.mkdir(parents=True, exist_ok=True)
+    retired_dir = ROOT / "data" / "retired_demo"
+    for name in RETIRED_DEMO:
+        for path in (directory / name, directory / f"{name}-wal", directory / f"{name}-shm"):
+            if not path.is_file():
+                continue
+            try:
+                retired_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(path, retired_dir / path.name)
+            except OSError:
+                print(f"Chưa gỡ được {path.name} (file đang được ứng dụng mở). Chạy stop.bat rồi chạy lại install.bat.")
+                continue
+            if path.name == name:
+                print(f"Đã gỡ ngày demo cũ {name} khỏi danh sách (chuyển sang data/retired_demo).")
     for archive, name in archives:
         destination = directory / name
         if destination.exists():
