@@ -1139,4 +1139,32 @@ div[role="dialog"], [data-testid="stDialog"] [role="dialog"] { border-radius:20p
 .mw-session { height:112px; }
 .stVerticalBlock[class*="st-key-card_mw_orders"] h4 { display:none; }
 @media(max-width:900px) { .block-container { padding:1rem .8rem; } .page-title { font-size:1.5rem !important; } .ts-clock { display:none; } }
+/* ---- Chuyển động: chỉ chạy khi một khối MỚI xuất hiện (đổi trang, đổi tab, mở hộp thoại); khối đang tự làm mới
+   (đồng hồ, bảng giá khi phát) được Streamlit giữ nguyên nên không nhấp nháy. ---- */
+@keyframes ts-rise { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:none; } }
+@keyframes ts-pop { from { opacity:0; transform:translateY(10px) scale(.985); } to { opacity:1; transform:none; } }
+@keyframes ts-fade { from { opacity:0; } to { opacity:1; } }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > * {
+  animation:ts-rise .34s cubic-bezier(.2,.7,.2,1) both; }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > :nth-child(2) { animation-delay:.03s; }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > :nth-child(3) { animation-delay:.06s; }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > :nth-child(4) { animation-delay:.09s; }
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > :nth-child(n+5) { animation-delay:.12s; }
+[data-testid="stTabPanel"] { animation:ts-rise .28s cubic-bezier(.2,.7,.2,1) both; }
+div[role="dialog"] { animation:ts-pop .26s cubic-bezier(.2,.7,.2,1) both; }
+[data-testid="stPopoverBody"] { animation:ts-pop .2s cubic-bezier(.2,.7,.2,1) both; }
+[data-testid="stToast"], [data-testid="stAlertContainer"] { animation:ts-fade .25s ease both; }
+.stButton > button, .stFormSubmitButton > button, [data-testid="stPopover"] button, [data-testid="stTab"],
+[data-testid="stButtonGroup"] button, [data-testid="stSidebar"] a, [data-testid="stExpander"] summary {
+  transition:background-color .18s ease, color .18s ease, border-color .18s ease, box-shadow .18s ease, transform .12s ease; }
+.stButton > button:hover:not(:disabled), .stFormSubmitButton > button:hover:not(:disabled),
+[data-testid="stTab"]:hover, [data-testid="stButtonGroup"] button:hover {
+  transform:translateY(-1px); box-shadow:0 6px 16px rgba(16,43,63,.10); }
+.stButton > button:active:not(:disabled), .stFormSubmitButton > button:active:not(:disabled),
+[data-testid="stTab"]:active, [data-testid="stButtonGroup"] button:active { transform:translateY(0) scale(.98); }
+[data-testid="stSidebar"] a:hover { transform:translateX(2px); }
+[data-testid="stMetric"], .stVerticalBlock[class*="st-key-card"] { transition:box-shadow .2s ease; }
+[data-testid="stMetric"]:hover { box-shadow:0 10px 26px rgba(16,43,63,.09); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation:none !important; transition:none !important; } }
 """

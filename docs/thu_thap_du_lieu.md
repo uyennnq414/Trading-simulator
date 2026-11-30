@@ -84,6 +84,7 @@ collect.bat start --background          # chạy nền, log ở logs/collector
 collect.bat stop                        # dừng an toàn
 collect.bat history                     # SSI: tải bù OHLCV/tổng hợp/trần sàn (biểu đồ 1 tháng)
 collect.bat history --overwrite         # như trên, ghi lại file bổ sung đã có
+collect.bat history --offline --overwrite  # không gọi SSI: dựng lại file bổ sung từ ssi_lich_su.sqlite đã tải
 collect.bat check 2026-11-25            # kiểm tra chất lượng + tương thích, không công bố
 collect.bat publish 2026-11-25          # kiểm tra rồi công bố (dùng khi công bố tự động bị từ chối)
 ```
@@ -140,6 +141,10 @@ Không cần sửa mã, chạy migration hay thao tác tay:
 - **Đăng ký mã.** Khi mở một ngày, backend tự đăng ký (insert-only) các mã VN30 của ngày đó vào danh mục chứng khoán. Hồ sơ đã có không bị sửa.
 - **Bảng giá, biên độ, phiên, chỉ số.** Dữ liệu này đọc từ file ngày.
 - **OHLCV/Summary.** Đọc từ file bổ sung SSI (45 ngày tới ngày giao dịch) để vẽ biểu đồ 1 tháng. `collect.bat history` ghi file bổ sung cho **mọi** ngày mô phỏng: 6 ngày demo, ngày SSI và ngày NEO đã công bố. Rổ VN30 lấy từ chính file ngày. File đã có thì giữ nguyên, trừ khi thêm `--overwrite`.
+  - Nến ngày của cổ phiếu lấy từ nến SSI (`dailyOhlc`). Nếu SSI không trả nến cho mã-ngày đó, nến được dựng từ tổng hợp ngày (`securitiesSummary`: mở, cao, thấp, đóng, KL khớp).
+  - SSI trả giá lịch sử **đã điều chỉnh** theo các sự kiện quyền xảy ra sau ngày đó (cổ tức, thưởng, chia tách). Khi dựng file bổ sung, giá được đưa về **giá thực** bằng tham chiếu thực tế của từng ngày (bảng `tran_san`): hệ số(d) = đóng cửa điều chỉnh phiên trước / tham chiếu(d). Kết quả làm tròn tới 10 VND.
+  - Khi có nhiều bản nến cho cùng một ngày, loader ưu tiên bản có giá là bội số của 10 VND (giá thực), rồi mới tới bản ghi nhận sớm nhất.
+  - Ngày mới thu bằng `collect.bat start` tự có file bổ sung sau bước cuối ngày. Muốn dựng lại cho mọi ngày thì chạy `thu_bieu_do_thang.bat` (tải từ SSI) hoặc `thu_bieu_do_thang.bat offline` (không gọi API).
 - **Quy tắc và lịch.** Lấy từ cấu hình HOSE dùng chung ([lich_va_quy_tac.md](lich_va_quy_tac.md)): quy tắc hiệu lực từ 05/05/2025, lịch đầy đủ cho các năm khai báo trong `nam_day_du` (hiện là 2026). Ngoài phạm vi lịch đầy đủ là `NEEDS_CALENDAR`; không suy diễn ngày nghỉ.
 
 ## Giới hạn đã biết (BLOCKED / cần quyết định)
