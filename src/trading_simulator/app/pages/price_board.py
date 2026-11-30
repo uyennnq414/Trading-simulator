@@ -482,7 +482,7 @@ def _stock_chart(client: BackendClient, row: dict[str, Any]) -> None:
             labels.append(f"{today}*")
         _candles(labels, pd.DataFrame(rows), ref=None)
         note = f" {today}* là nến tạm tính của ngày đang phát, tới mốc mô phỏng hiện tại." if provisional else ""
-        st.caption(f"{len(points)} phiên có dữ liệu ngày trong một tháng gần nhất (bộ demo chỉ có các ngày đã thu thập).{note}")
+        st.caption(f"{len(points)} phiên có dữ liệu ngày trong một tháng trước ngày đang phát (giá thực, chưa điều chỉnh quyền).{note}")
 
 
 def _candles(labels: list[str], bars: pd.DataFrame, *, ref: Decimal | None) -> None:
