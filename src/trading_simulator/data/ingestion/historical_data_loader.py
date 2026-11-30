@@ -2,6 +2,7 @@ import asyncio
 import csv
 import hashlib
 import heapq
+import logging
 import json
 import re
 import sqlite3
@@ -15,6 +16,7 @@ from itertools import groupby, islice
 from pathlib import Path
 from time import monotonic
 from zoneinfo import ZoneInfo
+from trading_simulator.data.database.write_gate import write_gate
 
 DATA_DIRECTORY = Path(__file__).resolve().parents[4] / "data" / "market_data"
 BUSINESS_ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -41,6 +43,23 @@ _LEGACY = {
     "idx": ("INDEX", "index_code", "id,ts_ms,ts,src,index_code,index_time,value,change,pct_change,total_vol,total_val,market_status"),
     "session": ("MARKET_FLAG", "market_code", "id,ts_ms,ts,src,market_code,status,raw_status,session_time"),
 }
+
+
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_REPORTED_BAD_FILES: set[str] = set()
+
+
+def _sqlite_file(path: Path) -> bool:
+    """A damaged or half-written archive (empty, not SQLite) is skipped instead of stopping the API; logged once."""
+    try:
+        with path.open("rb") as handle:
+            ok = handle.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    except OSError:
+        ok = False
+    if not ok and str(path) not in _REPORTED_BAD_FILES:
+        _REPORTED_BAD_FILES.add(str(path))
+        logging.getLogger(__name__).warning("HISTORICAL_ARCHIVE_UNREADABLE: bỏ qua %s (không phải file SQLite hợp lệ)", path.name)
+    return ok
 
 
 @contextmanager
@@ -185,6 +204,8 @@ class HistoricalDataLoader:
                 match = _FILE.fullmatch(path.name)
                 if match is None or path.name in seen or not path.is_file() or path.is_symlink():
                     continue
+                if not _sqlite_file(path):
+                    continue
                 try:
                     day = date.fromisoformat(match[1])
                 except ValueError:
@@ -322,11 +343,18 @@ class HistoricalDataLoader:
         for partition, path in self.files():
             if path.stem != partition.isoformat() or (day is not None and day != partition):
                 continue
-            with read_database(path) as db:
-                if not _checked_table(db, "meta", "key,value"):
-                    continue
-                recorded = db.execute("SELECT value FROM meta WHERE key='trading_date'").fetchone()
-                accepted = recorded is not None and str(recorded[0]) == partition.isoformat()
+            try:
+                with read_database(path) as db:
+                    if not _checked_table(db, "meta", "key,value"):
+                        continue
+                    recorded = db.execute("SELECT value FROM meta WHERE key='trading_date'").fetchone()
+                    accepted = recorded is not None and str(recorded[0]) == partition.isoformat()
+            except sqlite3.DatabaseError:
+                # SQLite header present but the file is damaged: not offered as a trading day.
+                if str(path) not in _REPORTED_BAD_FILES:
+                    _REPORTED_BAD_FILES.add(str(path))
+                    logging.getLogger(__name__).warning("HISTORICAL_ARCHIVE_UNREADABLE: bỏ qua %s (file SQLite hỏng)", path.name)
+                continue
             if accepted:
                 yield partition, path
 
@@ -802,6 +830,13 @@ class SQLiteMarketDataAdapter:
                             await asyncio.sleep(0)
                     self._pending = next(self._feed, None)
                     processed += 1
+                    # Publish progress after every event, not only at the end of the batch: API requests may run
+                    # between two events (write gate), and order admission compares the clock with the time of the
+                    # depth already applied. Same rule as below: never publish a time whose events are unread.
+                    reached = last_read if self._pending is None or _receipt_time(self._pending) > last_read \
+                        else last_read - timedelta(microseconds=1)
+                    if reached > self._as_of:
+                        self._as_of = reached
                 self.processed += processed
                 if self._pending is not None and _receipt_time(self._pending) <= desired:
                     # Backlog (data denser than the machine can process at this speed):
@@ -827,7 +862,8 @@ class SQLiteMarketDataAdapter:
                         continue
                 if desired >= self.closes_at:
                     if self.on_complete is not None:
-                        await self.on_complete(self.closes_at)
+                        async with write_gate():
+                            await self.on_complete(self.closes_at)
                     self.state = "COMPLETED"
                     break
                 next_time = _receipt_time(self._pending) if self._pending is not None else self.closes_at
@@ -853,7 +889,8 @@ class SQLiteMarketDataAdapter:
         """
         for attempt in range(20):
             try:
-                await self.on_matching_event(event, _receipt_time(event))
+                async with write_gate():  # one write unit at a time on the event loop (see write_gate.py)
+                    await self.on_matching_event(event, _receipt_time(event))
                 return
             except Exception as exc:  # sqlalchemy OperationalError wraps sqlite3's
                 if "database is locked" not in str(exc) or attempt == 19:
@@ -866,7 +903,8 @@ class SQLiteMarketDataAdapter:
             return
         callback = self.on_recovered
         self.on_recovered = None
-        await callback(checkpoint)
+        async with write_gate():
+            await callback(checkpoint)
 
     def observed_events(self, start: datetime, end: datetime, *, as_of: datetime | None = None) -> Iterator[dict]:
         """Merge two ordered receipt streams without materializing rows or driving execution."""
@@ -1030,16 +1068,25 @@ class SQLiteMarketDataAdapter:
             with read_database(path) as db:
                 if not _checked_table(db, "trade", "id,symbol,ts_ms,ts,t,price,qty"):
                     continue
+                # Same admission as matching: whole positive price/quantity inside the day's band (when recorded).
+                band = db.execute(
+                    "SELECT ceiling_price, floor_price FROM static WHERE symbol=? AND ceiling_price>0 AND floor_price>0 "
+                    "ORDER BY ts_ms DESC LIMIT 1", (symbol,),
+                ).fetchone() if _checked_table(db, "static", "symbol,ts_ms,ceiling_price,floor_price") else None
+                ceiling, floor = (band[0], band[1]) if band else (None, None)
+                valid = ("typeof(price)='integer' AND price>0 AND typeof(qty)='integer' AND qty>0 "
+                         "AND (? IS NULL OR price BETWEEN ? AND ?)")
                 count = db.execute(
-                    "SELECT count(*) FROM trade WHERE symbol=? AND ts_ms>=? AND ts_ms<?",
-                    (symbol, low, high),
+                    f"SELECT count(*) FROM trade WHERE symbol=? AND ts_ms>=? AND ts_ms<? AND {valid}",
+                    (symbol, low, high, ceiling, floor, ceiling),
                 ).fetchone()[0] if offset else 0
                 if offset and offset >= count:
                     offset -= count
                     continue
                 rows = db.execute(
-                    """SELECT ts,t,price,qty FROM trade WHERE symbol=? AND ts_ms>=? AND ts_ms<?
-                       ORDER BY ts_ms,id LIMIT ? OFFSET ?""", (symbol, low, high, limit-len(result), offset),
+                    f"""SELECT ts,t,price,qty FROM trade WHERE symbol=? AND ts_ms>=? AND ts_ms<? AND {valid}
+                       ORDER BY ts_ms,id LIMIT ? OFFSET ?""",
+                    (symbol, low, high, ceiling, floor, ceiling, limit-len(result), offset),
                 )
                 result.extend({
                     "symbol": symbol, "source": HISTORICAL_SOURCE, "observed_at": row["ts"],

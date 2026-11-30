@@ -50,6 +50,7 @@ from trading_simulator.services.order_dispatch import (
     enqueue_matching_order,
     finish_matching_order,
 )
+from trading_simulator.data.database.write_gate import serialized_writes
 
 router = APIRouter(prefix="/trading", tags=["trading"])
 DatabaseSession = Annotated[Session, Depends(get_db)]
@@ -210,6 +211,7 @@ def list_execution_history(
 
 
 @router.post("/orders")
+@serialized_writes
 async def place_order(
     request: OrderRequest,
     session: DatabaseSession,
@@ -395,6 +397,7 @@ async def place_order(
 
 
 @router.patch("/orders/{order_id}")
+@serialized_writes
 async def amend_order(
     order_id: UUID,
     request: AmendOrderRequest,
@@ -524,6 +527,7 @@ async def amend_order(
 
 
 @router.delete("/orders/{order_id}")
+@serialized_writes
 async def cancel_order(
     order_id: UUID,
     request: CancelOrderRequest,

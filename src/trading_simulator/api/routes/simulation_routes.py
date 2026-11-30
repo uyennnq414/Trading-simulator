@@ -17,6 +17,7 @@ from trading_simulator.services.simulation_session_service import (
     SimulationSessionService,
     SimulationSessionView,
 )
+from trading_simulator.data.database.write_gate import serialized_writes
 
 router = APIRouter(prefix="/simulation/sessions", tags=["simulation sessions"])
 DatabaseSession = Annotated[Session, Depends(get_db)]
@@ -110,6 +111,7 @@ class SwitchCommand(BaseModel):
 
 
 @router.post("/switch")
+@serialized_writes
 async def switch_historical_day(command: SwitchCommand, request: Request) -> dict:
     """Open a new simulation for ``day`` starting at ``start`` (giờ VN) without restarting the API process."""
     from trading_simulator.app.main import switch_historical_session
@@ -129,6 +131,7 @@ async def switch_historical_day(command: SwitchCommand, request: Request) -> dic
 
 
 @router.post("/clock")
+@serialized_writes
 async def historical_clock(command: ClockCommand, request: Request) -> dict:
     historical = getattr(request.app.state, "historical_adapter", None)
     if historical is None:
