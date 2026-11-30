@@ -9,6 +9,7 @@ from trading_simulator.app.frontend_common import (
     render_sidebar,
     render_topbar,
 )
+from trading_simulator.app.runtime_switch import start_auto_shutdown
 from trading_simulator.app.pages import (
     analytics,
     market_watch,
@@ -39,6 +40,7 @@ page_groups = {
 navigation = st.navigation(page_groups, position="hidden")
 
 attach_styles()
+start_auto_shutdown()  # closing the last browser tab stops FastAPI and Streamlit after a short grace period
 client = api_client()
 client.begin_render()
 previous_page = st.session_state.get("frontend_previous_page")

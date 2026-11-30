@@ -38,13 +38,14 @@ Database đã có thì được giữ nguyên.
 | Mở ứng dụng (ngày mới nhất) | `start.bat` |
 | Mở phiên mới 1 tỷ VND cho một ngày | `start.bat --historical-at 2026-11-13T09:00:00+07:00 --confirm-switch` |
 | Chỉ xem | `start.bat --read-only-startup` |
-| Dừng | `stop.bat` |
+| Dừng | Đóng tab trình duyệt (tự tắt sau khoảng 20 giây) hoặc `stop.bat` |
 
 Mở [http://127.0.0.1:8501](http://127.0.0.1:8501).
 
 - Trong Market Watch, nhấn **Phát** để chạy đồng hồ từ 09:00, chọn tốc độ x1/x5/x10.
 - Nút **Đổi ngày mô phỏng** mở phiên mới cho ngày khác: chỉ máy chủ dữ liệu (FastAPI) khởi động lại, trang giữ kết nối và tự chuyển sang ngày mới sau vài giây.
 - Mở lại cùng ngày mà không có `--confirm-switch` thì phiên cũ được tiếp tục.
+- **Tự tắt khi đóng trình duyệt:** khi không còn tab nào mở trang trong khoảng 20 giây, FastAPI và Streamlit tự dừng (như chạy `stop.bat`). Tải lại trang hay đổi ngày mô phỏng không làm tắt. Muốn giữ máy chủ chạy, đặt biến môi trường `TRADING_SIMULATOR_AUTO_SHUTDOWN=0` trước khi chạy `start.bat`.
 
 ## Dữ liệu demo
 

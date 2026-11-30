@@ -72,6 +72,59 @@ def schedule_restart(arguments: list[str]) -> None:
     _spawn([sys.executable, str(Path(__file__).resolve()), "detach", sys.executable, *arguments])
 
 
+_AUTO_SHUTDOWN_STARTED = False
+
+
+def start_auto_shutdown() -> None:
+    """Stop FastAPI and Streamlit when no browser tab has been connected for a grace period.
+
+    Runs once per Streamlit process as a daemon thread. The grace period (default 20 s,
+    env TRADING_SIMULATOR_AUTO_SHUTDOWN_SECONDS) covers a page reload and a day switch, which keeps the
+    Streamlit session connected. Set TRADING_SIMULATOR_AUTO_SHUTDOWN=0 to keep the servers running.
+    Only active for an app started by start.py (its process state file exists)."""
+    global _AUTO_SHUTDOWN_STARTED
+    if _AUTO_SHUTDOWN_STARTED or os.getenv("TRADING_SIMULATOR_AUTO_SHUTDOWN", "1").strip() in {"0", "false", "no"}:
+        return
+    _AUTO_SHUTDOWN_STARTED = True
+    try:
+        grace = max(5.0, float(os.getenv("TRADING_SIMULATOR_AUTO_SHUTDOWN_SECONDS", "20")))
+    except ValueError:
+        grace = 20.0
+
+    def active_tabs() -> int | None:
+        try:
+            from streamlit.runtime import get_instance
+
+            return get_instance()._session_mgr.num_active_sessions()
+        except Exception:  # noqa: BLE001 - internal API missing in another Streamlit version: watchdog off
+            return None
+
+    def watch() -> None:
+        seen, empty_since = False, None
+        while True:
+            time.sleep(2.0)
+            count = active_tabs()
+            if count is None:
+                _log("Tự tắt khi đóng trình duyệt: không đọc được số tab kết nối; bỏ qua.")
+                return
+            if count > 0:
+                seen, empty_since = True, None
+                continue
+            if not seen or not (PROJECT_ROOT / ".local" / "runtime-processes.json").is_file():
+                continue
+            empty_since = empty_since or time.monotonic()
+            if time.monotonic() - empty_since >= grace:
+                _log(f"Không còn tab trình duyệt nào trong {int(grace)} giây: tự dừng FastAPI và Streamlit (stop.py).")
+                # Detach twice (like the day switch) so stop.py is not a child of Streamlit: on Windows
+                # taskkill /T on Streamlit would otherwise end stop.py itself.
+                _spawn([sys.executable, str(Path(__file__).resolve()), "detach-stop", sys.executable])
+                return
+
+    import threading
+
+    threading.Thread(target=watch, name="auto-shutdown", daemon=True).start()
+
+
 def _log(message: str) -> None:
     LOG_FILE.parent.mkdir(exist_ok=True)
     with LOG_FILE.open("a", encoding="utf-8") as output:
@@ -80,6 +133,14 @@ def _log(message: str) -> None:
 
 def _main(argv: list[str]) -> int:
     stage, python, args = argv[0], argv[1], argv[2:]
+    if stage == "detach-stop":
+        _spawn([python, str(Path(__file__).resolve()), "stop", python])
+        return 0
+    if stage == "stop":
+        time.sleep(0.5)
+        stopped = subprocess.run([python, "stop.py"], cwd=PROJECT_ROOT, check=False)
+        _log(f"stop.py (tự tắt khi đóng trình duyệt) kết thúc với mã {stopped.returncode}")
+        return stopped.returncode
     if stage == "detach":
         # Re-launch as the worker and exit, leaving the worker without a live parent.
         _spawn([python, str(Path(__file__).resolve()), "work", python, *args])
