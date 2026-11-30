@@ -107,8 +107,9 @@ class BackendClient:
         *,
         params: dict[str, object] | None = None,
         json_body: dict[str, object] | None = None,
+        timeout: float | None = None,
     ) -> ApiResponse:
-        return self._request("POST", path, params=params, json_body=json_body)
+        return self._request("POST", path, params=params, json_body=json_body, timeout=timeout)
 
     def delete(
         self,
@@ -129,6 +130,7 @@ class BackendClient:
         *,
         params: dict[str, object] | None = None,
         json_body: dict[str, object] | None = None,
+        timeout: float | None = None,
     ) -> ApiResponse:
         if method != "GET":
             self._render_reads.clear()
@@ -138,6 +140,7 @@ class BackendClient:
                 path,
                 params=params,
                 json=json_body,
+                timeout=httpx.Timeout(timeout, connect=3.0) if timeout else httpx.USE_CLIENT_DEFAULT,
             )
         except httpx.TimeoutException:
             return ApiResponse(False, None, message="Backend không phản hồi trong thời hạn chờ.")

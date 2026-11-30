@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, time
+from datetime import UTC, date, datetime, time
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -102,6 +102,28 @@ def get_current_simulation_session(
             detail={"status": "UNAVAILABLE", "reason": "NO_ACTIVE_SIMULATION_SESSION"},
         )
     return _session_payload(result)
+
+
+class SwitchCommand(BaseModel):
+    day: date
+    start: Literal["09:00", "09:15", "13:00"] = "09:00"
+
+
+@router.post("/switch")
+async def switch_historical_day(command: SwitchCommand, request: Request) -> dict:
+    """Open a new simulation for ``day`` starting at ``start`` (giờ VN) without restarting the API process."""
+    from trading_simulator.app.main import switch_historical_session
+
+    if getattr(request.app.state, "historical_adapter", None) is None or request.app.state.read_only_startup:
+        raise HTTPException(status_code=409, detail="HISTORICAL_SWITCH_UNAVAILABLE")
+    if command.day not in request.app.state.historical_adapter.playback_days:
+        raise HTTPException(status_code=422, detail="HISTORICAL_DAY_UNAVAILABLE")
+    at = datetime.combine(command.day, time.fromisoformat(command.start), BUSINESS_ZONE)
+    try:
+        await switch_historical_session(request.app, at)
+    except (RuntimeError, ValueError, ConfigError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return request.app.state.historical_adapter.status()
 
 
 @router.post("/clock")

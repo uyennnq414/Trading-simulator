@@ -120,9 +120,20 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                                      "để lấy trạng thái thị trường, không cần phát hay tua.",
         )
         st.caption("Phiên mới có 1.000.000.000 VND ảo. Lệnh đang chờ của phiên cũ sẽ bị hủy, lịch sử và nghĩa vụ đã phát sinh được giữ nguyên. "
-                   "Máy chủ dữ liệu khởi động lại vài giây; trang giữ nguyên kết nối và tự chuyển sang phiên mới.")
+                   "Chuyển ngay trong vài giây, không cần khởi động lại ứng dụng.")
         if st.button("Mở phiên mới", type="primary", use_container_width=True, key="switch_apply", disabled=day is None):
+            # Switch inside the running API: no process restart, ready in a few seconds on every OS.
+            with st.spinner("Đang mở phiên mô phỏng mới…"):
+                switched = client.post("/simulation/sessions/switch", json_body={"day": day.isoformat(), "start": start},
+                                       timeout=120)
+            if switched.ok:
+                st.session_state.clear()
+                st.rerun()
+            if switched.status_code not in (404, 405):
+                st.error(f"Chưa mở được phiên mới ({switched.message or switched.status_code}).")
+                return
             try:
+                # Older API without in-process switch: restart FastAPI with the new day.
                 schedule_restart(start_arguments(source, day=day, new_session=True, start=start))
             except (RuntimeError, ValueError, OSError) as exc:
                 st.error(str(exc))

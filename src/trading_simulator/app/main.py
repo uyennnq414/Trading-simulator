@@ -31,6 +31,81 @@ from trading_simulator.data.ingestion.historical_data_loader import (
 )
 
 
+def _close_orders_at_end(adapter: SQLiteMarketDataAdapter):
+    """End of the trading day (15:00): open orders of the day's simulation expire."""
+    async def close_historical_orders(at: datetime) -> None:
+        def close() -> None:
+            with SessionFactory() as session:
+                service = SimulationSessionService(session, clock=lambda: at)
+                current = service.active_for_source(HISTORICAL_SOURCE)
+                session.rollback()
+                opened = current.created_at if current else None
+                if opened is not None and opened.replace(tzinfo=opened.tzinfo or UTC) == adapter.opens_at:
+                    service.close_orders(current.simulation_session_id, at=at)
+        await asyncio.to_thread(close)
+    return close_historical_orders
+
+
+def _save_clock(adapter: SQLiteMarketDataAdapter) -> None:
+    with SessionFactory() as session:
+        service = SimulationSessionService(session, clock=adapter.now)
+        current = service.active_for_source(HISTORICAL_SOURCE)
+        session.rollback()
+        if current and current.created_at.replace(tzinfo=current.created_at.tzinfo or UTC) == adapter.opens_at:
+            service.save_historical_clock(current.simulation_session_id, adapter.now())
+
+
+_SWITCH_LOCK = asyncio.Lock()
+
+
+async def switch_historical_session(app: FastAPI, as_of: datetime) -> None:
+    """Open a new simulation (other day or start session) inside the running API, without restarting the process.
+
+    Same steps as a start with --confirm-switch: archive the current simulation (pending orders cancelled, history
+    and obligations kept), open a fresh 1 tỷ VND session, register the day's equities, then replace the clock and the
+    matching runtime. Requests read app.state on every call, so they move to the new day at once."""
+    if app.state.read_only_startup or app.state.historical_adapter is None:
+        raise RuntimeError("HISTORICAL_SWITCH_UNAVAILABLE")
+    async with _SWITCH_LOCK:
+        old = app.state.historical_adapter
+        market_files = old.loader
+        new = SQLiteMarketDataAdapter(market_files, as_of)  # rejects a day outside the archive before any change
+        await old.stop()
+        old.state = "PAUSED" if old.state != "COMPLETED" else old.state  # no order admission on the old clock
+        await asyncio.to_thread(_save_clock, old)
+
+        def open_session() -> None:
+            with SessionFactory() as session:
+                service = SimulationSessionService(session, clock=new.now)
+                previous = service.active_for_source(HISTORICAL_SOURCE)
+                if previous is None:
+                    try:
+                        previous = service.single_active()
+                    except ConfigError:
+                        previous = None
+                session.rollback()
+                service.reset(
+                    previous.owner_id if previous else uuid4(),
+                    idempotency_key=f"demo-switch:{uuid4().hex}", profile_id=HISTORICAL_SOURCE,
+                )
+            try:
+                register_historical_day(SessionFactory, new.trading_date, market_files)
+            except (SQLAlchemyError, ValueError):
+                logging.getLogger(__name__).warning("HISTORICAL_SECURITY_REGISTRATION_UNAVAILABLE")
+
+        await asyncio.to_thread(open_session)
+        runtime = SharedRuntime(SessionFactory, read_only=False, vn30=market_files.constituents)
+        runtime.configure_historical(new)
+        try:
+            await runtime.finalize_pending_mtl(HISTORICAL_SOURCE)
+        except Exception:
+            logging.getLogger(__name__).exception("MTL restart recovery unavailable")
+        new.on_complete = _close_orders_at_end(new)
+        app.state.historical_adapter = new
+        app.state.shared_runtime = runtime
+        new.start_at_session()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -137,18 +212,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:
             logging.getLogger(__name__).exception("MTL restart recovery unavailable")
 
-        async def close_historical_orders(at: datetime) -> None:
-            def close() -> None:
-                with SessionFactory() as session:
-                    service = SimulationSessionService(session, clock=lambda: at)
-                    current = service.active_for_source(HISTORICAL_SOURCE)
-                    session.rollback()
-                    opened = current.created_at if current else None
-                    if opened is not None and opened.replace(tzinfo=opened.tzinfo or UTC) == historical_adapter.opens_at:
-                        service.close_orders(current.simulation_session_id, at=at)
-            await asyncio.to_thread(close)
-
-        historical_adapter.on_complete = close_historical_orders
+        historical_adapter.on_complete = _close_orders_at_end(historical_adapter)
         if switch_key:
             # A new session opened at 09:15 or 13:00 starts there directly (no order exists before it).
             historical_adapter.start_at_session()
@@ -185,15 +249,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if app.state.historical_adapter is not None:
             await app.state.historical_adapter.stop()
             if not read_only_startup:
-                historical_adapter = app.state.historical_adapter
-                with SessionFactory() as session:
-                    service = SimulationSessionService(session, clock=historical_adapter.now)
-                    current = service.active_for_source(HISTORICAL_SOURCE)
-                    session.rollback()
-                    if current and current.created_at.replace(
-                        tzinfo=current.created_at.tzinfo or UTC,
-                    ) == historical_adapter.opens_at:
-                        service.save_historical_clock(current.simulation_session_id, historical_adapter.now())
+                _save_clock(app.state.historical_adapter)
         if maintenance_task is not None:
             maintenance_task.cancel()
             with suppress(asyncio.CancelledError):

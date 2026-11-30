@@ -43,7 +43,7 @@ Database đã có thì được giữ nguyên.
 Mở [http://127.0.0.1:8501](http://127.0.0.1:8501).
 
 - Trong Market Watch, nhấn **Phát** để chạy đồng hồ từ 09:00, chọn tốc độ x1/x5/x10.
-- Nút **Đổi ngày mô phỏng** mở phiên mới cho ngày khác: chỉ máy chủ dữ liệu (FastAPI) khởi động lại, trang giữ kết nối và tự chuyển sang ngày mới sau vài giây. Mục **Vào thẳng phiên** cho chọn đồng hồ bắt đầu từ 09:00 (cả ngày), 09:15 (khớp liên tục sáng) hoặc 13:00 (khớp liên tục chiều). Dữ liệu trước mốc đó chỉ được đọc để lấy trạng thái thị trường, nên phiên sẵn sàng sau vài giây.
+- Nút **Đổi ngày mô phỏng** mở phiên mới cho ngày khác: phiên mới được mở ngay trong FastAPI đang chạy (không khởi động lại tiến trình), xong sau vài giây. Mục **Vào thẳng phiên** cho chọn đồng hồ bắt đầu từ 09:00 (cả ngày), 09:15 (khớp liên tục sáng) hoặc 13:00 (khớp liên tục chiều). Dữ liệu trước mốc đó chỉ được đọc để lấy trạng thái thị trường, nên phiên sẵn sàng sau vài giây.
 - Hàng **Tua nhanh tới** (09:15, 11:30, 13:00, 14:30, 15:00) đưa đồng hồ tới mốc sau trong cùng ngày. Trên đường tua, mọi dữ liệu và lệnh chờ vẫn được xử lý lần lượt nên có thể mất vài phút. Trong lúc tua không đặt được lệnh mới; bấm **Dừng** để dừng tại mốc đã tới.
 - Nút **Đến T+2** bật khi ngày giao dịch đã chạy hết tới 15:00. Nút này tiến đồng hồ tới ngày đến hạn thanh toán và tất toán các giao dịch đã khớp.
 - Mở lại cùng ngày mà không có `--confirm-switch` thì phiên cũ được tiếp tục.
