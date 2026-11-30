@@ -144,6 +144,7 @@ Không cần sửa mã, chạy migration hay thao tác tay:
   - Nến ngày của cổ phiếu lấy từ nến SSI (`dailyOhlc`). Nếu SSI không trả nến cho mã-ngày đó, nến được dựng từ tổng hợp ngày (`securitiesSummary`: mở, cao, thấp, đóng, KL khớp).
   - SSI trả giá lịch sử **đã điều chỉnh** theo các sự kiện quyền xảy ra sau ngày đó (cổ tức, thưởng, chia tách). Khi dựng file bổ sung, giá được đưa về **giá thực** bằng tham chiếu thực tế của từng ngày (bảng `tran_san`): hệ số(d) = đóng cửa điều chỉnh phiên trước / tham chiếu(d). Kết quả làm tròn tới 10 VND.
   - Khi có nhiều bản nến cho cùng một ngày, loader ưu tiên bản có giá là bội số của 10 VND (giá thực), rồi mới tới bản ghi nhận sớm nhất.
+  - Dự án kèm sẵn `data_sample/historical_demo/2026-11-27_supplement_ssi_bundle.sqlite.gz` (rổ VN30 + VNINDEX/VN30, 28/09–27/11/2026, giá thực); `install.bat` giải nén vào `data/market_data/`. Tên file khác file do `collect.py` tạo nên dữ liệu thu sau này vẫn được đọc.
   - Ngày mới thu bằng `collect.bat start` tự có file bổ sung sau bước cuối ngày. Muốn dựng lại cho mọi ngày thì chạy `thu_bieu_do_thang.bat` (tải từ SSI) hoặc `thu_bieu_do_thang.bat offline` (không gọi API).
 - **Quy tắc và lịch.** Lấy từ cấu hình HOSE dùng chung ([lich_va_quy_tac.md](lich_va_quy_tac.md)): quy tắc hiệu lực từ 05/05/2025, lịch đầy đủ cho các năm khai báo trong `nam_day_du` (hiện là 2026). Ngoài phạm vi lịch đầy đủ là `NEEDS_CALENDAR`; không suy diễn ngày nghỉ.
 

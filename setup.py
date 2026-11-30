@@ -25,6 +25,9 @@ DEMO_ARCHIVES = (
     # Official VN30 constituents (verified, effective 2025-11-26..2026-11-26) and
     # the 27/11 index/flag observations.
     "2026-11-27_supplement.sqlite",
+    # SSI daily bars + securities summary of the VN30 basket, 28/09-27/11/2026 (actual prices), for the
+    # 1-month chart. Newer days: collect.py history / thu_bieu_do_thang.bat.
+    "2026-11-27_supplement_ssi_bundle.sqlite",
 )
 
 
@@ -165,7 +168,7 @@ def install_historical_demo() -> bool:
                 os.link(prepared, destination)
             except FileExistsError:
                 pass
-    print("Dữ liệu thị trường cho sáu ngày demo đã sẵn sàng.")
+    print("Dữ liệu thị trường demo (sáu ngày + nến ngày SSI 28/09–27/11 cho biểu đồ 1 tháng) đã sẵn sàng.")
     return True
 
 
