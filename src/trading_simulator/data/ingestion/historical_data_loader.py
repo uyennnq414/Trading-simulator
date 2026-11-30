@@ -572,6 +572,11 @@ class SQLiteMarketDataAdapter:
         self._as_of = self.opens_at
         self._initial_target = min(max(as_of.astimezone(UTC), self.opens_at), self.closes_at) if as_of else self.opens_at
         self.recovery_checkpoint: datetime | None = None
+        self.seek_target: datetime | None = None
+        # A new simulation that starts at a later session (09:15, 13:00) holds no order before that time: quotes and
+        # trades before it only need to be read, not matched. Session flags and security masters are still applied.
+        self.matching_from: datetime | None = None
+        self._resume_after_seek = False
         self.state = "READY"
         self.speed = 1
         self.processed = 0
@@ -679,6 +684,7 @@ class SQLiteMarketDataAdapter:
         return {"state": self.state, "speed": self.speed, "as_of": self.now(),
                 "trading_date": self.trading_date, "days": self.playback_days,
                 "processed_events": self.processed, "playback_reason": self.error,
+                "seek_target": self.seek_target,
                 "trade_history_status": "AVAILABLE" if self.loader.has_trades(self.trading_date) else "UNAVAILABLE"}
 
     def command(self, action: str, speed: int) -> None:
@@ -686,6 +692,9 @@ class SQLiteMarketDataAdapter:
             raise ValueError("Tốc độ chỉ có thể là 1, 5 hoặc 10.")
         if self.error is not None:
             raise ValueError("Luồng dữ liệu lịch sử đã dừng do lỗi.")
+        if action in {"pause", "play"}:
+            # Pause/Phát during a jump ends the jump at the time already reached.
+            self.seek_target = None
         if action == "pause" and self.state == "RUNNING" and self.now() < self.closes_at:
             self.state = "PAUSED"
         elif action == "play" and self.state in {"READY", "PAUSED", "RUNNING"}:
@@ -695,6 +704,34 @@ class SQLiteMarketDataAdapter:
                 self.task = asyncio.create_task(self._play())
         else:
             raise ValueError("Đồng hồ không thể thực hiện thao tác này.")
+        self._wake.set()
+
+    def start_at_session(self) -> bool:
+        """New simulation opened at a later start time: prepare the clock up to it at once and pause there."""
+        target = self._initial_target
+        if self.state != "READY" or target <= self.opens_at or target >= self.closes_at:
+            return False
+        self.matching_from = target
+        self.seek(target, 1)
+        return True
+
+    def seek(self, at: datetime, speed: int) -> None:
+        """Fast-forward to a later time of the same day, processing every event on the way (orders keep matching).
+
+        The clock keeps playing afterwards if it was playing; otherwise it pauses at the target."""
+        if speed not in (1, 5, 10):
+            raise ValueError("Tốc độ chỉ có thể là 1, 5 hoặc 10.")
+        if self.error is not None:
+            raise ValueError("Luồng dữ liệu lịch sử đã dừng do lỗi.")
+        target = min(at.astimezone(UTC), self.closes_at)
+        if self.state not in {"READY", "PAUSED", "RUNNING"} or target <= self.now():
+            raise ValueError("Chỉ có thể tua tới một mốc sau mốc hiện tại của ngày đang phát.")
+        self._resume_after_seek = self.state == "RUNNING"
+        self.seek_target = target
+        self._anchor, self._anchor_time = monotonic(), self._as_of
+        self.state, self.speed = "RUNNING", speed
+        if self.task is None or self.task.done():
+            self.task = asyncio.create_task(self._play())
         self._wake.set()
 
     def advance_for_settlement(self, at: datetime) -> None:
@@ -737,7 +774,8 @@ class SQLiteMarketDataAdapter:
                     self._wake.clear()
                     await self._wake.wait()
                     continue
-                desired = max(self._initial_target, self._anchor_time + timedelta(seconds=(monotonic() - self._anchor) * self.speed))
+                desired = max(self._initial_target, self.seek_target or self.opens_at,
+                              self._anchor_time + timedelta(seconds=(monotonic() - self._anchor) * self.speed))
                 desired = min(desired, self.closes_at)
                 processed = 0
                 last_read = None
@@ -745,9 +783,11 @@ class SQLiteMarketDataAdapter:
                     last_read = _receipt_time(self._pending)
                     if self.recovery_checkpoint is not None and self.on_recovered is not None:
                         await self._resume_pending_matching(_receipt_time(self._pending))
-                    if self.on_matching_event is not None and self._pending.get("event_type") in {
-                        "MARKET_FLAG", "MARKET_MASTER", "QUOTE", "TRADE",
-                    }:
+                    if self.on_matching_event is not None and self._pending.get("event_type") in (
+                        {"MARKET_FLAG", "MARKET_MASTER"}
+                        if self.matching_from is not None and _receipt_time(self._pending) < self.matching_from
+                        else {"MARKET_FLAG", "MARKET_MASTER", "QUOTE", "TRADE"}
+                    ):
                         await self._apply_matching_event(self._pending)
                         if processed % 16 == 15:
                             # Matching does synchronous DB I/O; yield regularly so API
@@ -771,6 +811,13 @@ class SQLiteMarketDataAdapter:
                 if self._initial_target > self.opens_at:
                     self._anchor, self._anchor_time = monotonic(), desired
                     self._initial_target = self.opens_at
+                if self.seek_target is not None and desired >= self.seek_target:
+                    # Jump reached: continue in real time from here, or pause there.
+                    self.seek_target = None
+                    self._anchor, self._anchor_time = monotonic(), desired
+                    if not self._resume_after_seek and desired < self.closes_at:
+                        self.state = "PAUSED"
+                        continue
                 if desired >= self.closes_at:
                     if self.on_complete is not None:
                         await self.on_complete(self.closes_at)

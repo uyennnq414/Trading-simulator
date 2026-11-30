@@ -35,6 +35,7 @@ UP, DOWN, REF, CEIL, FLOOR, MUTED = "#13A36A", "#E5484D", "#C98A00", "#B43BC8", 
 # Backend reasons -> câu giải thích cho người dùng.
 REASONS = {
     "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED": "Mã không thuộc danh mục mô phỏng VN30 của ngày đang xem. Bạn vẫn xem được thông tin và biểu đồ.",
+    "HISTORICAL_CLOCK_SEEKING": "Đồng hồ đang tua tới mốc đã chọn. Chờ tua xong rồi đặt lệnh.",
     "HISTORICAL_CLOCK_NOT_RUNNING": "Đồng hồ mô phỏng đang dừng. Nhấn Phát để chạy phiên rồi đặt lệnh.",
     "HISTORICAL_FRESH_CONFIRMED_DEPTH_REQUIRED": "Chưa có độ sâu thị trường đủ điều kiện trong 5 giây mô phỏng gần nhất (cần phiên khớp lệnh liên tục và Quote hợp lệ).",
     "HISTORICAL_CONTINUOUS_SESSION_NOT_CONFIRMED": "Ngoài phiên khớp lệnh liên tục. Chỉ đặt lệnh trong phiên liên tục (LO).",

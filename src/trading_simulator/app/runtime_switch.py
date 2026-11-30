@@ -35,13 +35,17 @@ def historical_days() -> tuple[date, ...]:
     return HistoricalDataLoader().available_days()
 
 
-def start_arguments(source: str, *, day: date | None = None, new_session: bool = True) -> list[str]:
-    """Build ``start.py`` arguments; ``new_session`` opens a fresh 1 tỷ VND session."""
+def start_arguments(
+    source: str, *, day: date | None = None, new_session: bool = True, start: str = "09:00",
+) -> list[str]:
+    """Build ``start.py`` arguments; ``new_session`` opens a fresh 1 tỷ VND session starting at ``start`` (giờ VN)."""
     if source != "SQLITE_HISTORICAL":
         raise ValueError("Chỉ hỗ trợ Historical Replay (SQLite lịch sử); giao dịch realtime đã tắt.")
     if day not in historical_days():
         raise ValueError("Ngày mô phỏng không có trong kho dữ liệu Historical.")
-    args = ["--source", "SQLITE_HISTORICAL", "--historical-at", f"{day.isoformat()}T09:00:00+07:00"]
+    if start not in {"09:00", "09:15", "13:00"}:
+        raise ValueError("Phiên bắt đầu chỉ có thể là 09:00, 09:15 hoặc 13:00.")
+    args = ["--source", "SQLITE_HISTORICAL", "--historical-at", f"{day.isoformat()}T{start}:00+07:00"]
     return [*args, "--confirm-switch"] if new_session else args
 
 

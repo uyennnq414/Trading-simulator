@@ -1099,6 +1099,7 @@ div[data-baseweb="input"] { border-radius:999px; background:#fff; border-color:#
 .mw-clock { font-size:.92rem; color:#0F2A3A; line-height:1.35; }
 .mw-clock b { font-weight:700; }
 .mw-clock span { display:block; color:var(--ts-muted); font-size:.8rem; }
+.mw-seek-label { font-size:.8rem; color:var(--ts-muted); font-weight:600; }
 .st-key-card_board { padding:.6rem .7rem .4rem .7rem !important; }
 .st-key-card_board [data-testid="stDataFrame"] { border:1px solid #EDF3F0; }
 .board-empty { display:flex; gap:1rem; align-items:flex-start; padding:1.2rem .6rem; color:#41535E; }

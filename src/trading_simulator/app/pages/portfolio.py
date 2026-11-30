@@ -69,9 +69,9 @@ def render() -> None:
             bool(st.session_state.get("portfolio_next_cursor"))
             and st.session_state.get("portfolio_cursor_signature") == signature
         )
-        load_clicked = load_col.button("Tải NAV snapshot", type="primary", key="portfolio_load", use_container_width=True)
+        load_clicked = load_col.button("Cập nhật NAV", type="primary", key="portfolio_load", use_container_width=True)
         next_clicked = next_col.button(
-            "Trang snapshot tiếp", disabled=not has_current_cursor, key="portfolio_next", use_container_width=True,
+            "Xem thêm mốc NAV", disabled=not has_current_cursor, key="portfolio_next", help="Bảng Các mốc NAV mỗi lần hiện tối đa 100 mốc; nút này hiện 100 mốc tiếp theo.", use_container_width=True,
         )
         if load_clicked or st.session_state.get("portfolio_signature") != signature:
             st.session_state["portfolio_cursor"] = None
@@ -82,7 +82,7 @@ def render() -> None:
 
         result = st.session_state.get("portfolio_result")
         if st.session_state.get("portfolio_signature") != signature:
-            render_unavailable("Scope hoặc khoảng thời gian đã đổi. Nhấn Tải NAV snapshot để truy vấn lại.")
+            render_unavailable("Scope hoặc khoảng thời gian đã đổi. Nhấn Cập nhật NAV để tải lại.")
         elif isinstance(result, ApiResponse) and not result.ok:
             render_api_response_error(result, title="Portfolio snapshot unavailable")
         elif isinstance(result, ApiResponse) and isinstance(result.data, dict):

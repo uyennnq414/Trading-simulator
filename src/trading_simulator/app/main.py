@@ -149,6 +149,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.to_thread(close)
 
         historical_adapter.on_complete = close_historical_orders
+        if switch_key:
+            # A new session opened at 09:15 or 13:00 starts there directly (no order exists before it).
+            historical_adapter.start_at_session()
     if not historical:
         runtime.restore_market_state()
     if not read_only_startup and not historical:

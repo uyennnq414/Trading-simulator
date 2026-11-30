@@ -28,8 +28,9 @@ class ResetSimulationSessionRequest(BaseModel):
 
 
 class ClockCommand(BaseModel):
-    action: Literal["play", "pause", "settlement"]
+    action: Literal["play", "pause", "seek", "settlement"]
     speed: Literal[1, 5, 10] = 1
+    target: time | None = None  # giờ Việt Nam trong ngày đang phát, chỉ dùng với action "seek"
 
 
 def _session_payload(session: SimulationSessionView) -> dict[str, object]:
@@ -108,6 +109,14 @@ async def historical_clock(command: ClockCommand, request: Request) -> dict:
     historical = getattr(request.app.state, "historical_adapter", None)
     if historical is None:
         raise HTTPException(status_code=404, detail="HISTORICAL_CLOCK_UNAVAILABLE")
+    if command.action == "seek":
+        if command.target is None:
+            raise HTTPException(status_code=422, detail="SEEK_TARGET_REQUIRED")
+        try:
+            historical.seek(datetime.combine(historical.trading_date, command.target, BUSINESS_ZONE), command.speed)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="HISTORICAL_CLOCK_TRANSITION_UNAVAILABLE") from exc
+        return historical.status()
     if command.action != "settlement":
         try:
             historical.command(command.action, command.speed)

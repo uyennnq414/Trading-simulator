@@ -62,11 +62,12 @@ def render() -> None:
         bool(st.session_state.get("analytics_next_cursor"))
         and st.session_state.get("analytics_cursor_signature") == expected_signature
     )
-    load_clicked = load_col.button("Tải Analytics", type="primary", key="analytics_load", use_container_width=True)
+    load_clicked = load_col.button("Cập nhật phân tích", type="primary", key="analytics_load", help="Tính lại các chỉ số theo dữ liệu mới nhất của phiên (lệnh, khớp, NAV) trong khoảng ngày đã chọn.", use_container_width=True)
     next_clicked = next_col.button(
-        "Trang snapshot tiếp",
+        "Xem thêm mốc NAV",
         disabled=not has_current_cursor,
         key="analytics_next",
+        help="Bảng Các mốc NAV mỗi lần hiện tối đa 100 mốc; nút này hiện 100 mốc tiếp theo. Các chỉ số luôn tính trên toàn kỳ.",
         use_container_width=True,
     )
     if load_clicked or st.session_state.get("analytics_signature") != expected_signature:
@@ -77,10 +78,10 @@ def render() -> None:
 
     result = st.session_state.get("analytics_result")
     if st.session_state.get("analytics_signature") != expected_signature:
-        render_unavailable("Scope hoặc kỳ phân tích đã đổi. Nhấn Tải Analytics để truy vấn lại.")
+        render_unavailable("Scope hoặc kỳ phân tích đã đổi. Nhấn Cập nhật phân tích để tính lại.")
         return
     if not isinstance(result, ApiResponse):
-        render_unavailable("Chưa tải Analytics.")
+        render_unavailable("Chưa tính phân tích. Nhấn Cập nhật phân tích.")
         return
     if not result.ok:
         render_api_response_error(result, title="Analytics")

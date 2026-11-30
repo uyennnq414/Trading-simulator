@@ -132,6 +132,9 @@ class SharedRuntime:
         self._auction_windows: dict[str, tuple[datetime, datetime]] = {}
         self._auction_quotes: dict[tuple[str, str], tuple[tuple, tuple]] = {}
         self._auction_done: set[tuple[str, str]] = set()
+        # Historical replay asks for the active simulations several times per event; at fast-forward speed that query
+        # dominated. Session open/close is rare, so a short-lived answer per (source, day) is enough.
+        self._active_sessions_cache: dict[tuple[str, date], tuple[float, tuple[UUID, ...]]] = {}
         self._sources = {
             source: SourceRuntime(source)
             for source in MarketDataSource
@@ -313,6 +316,17 @@ class SharedRuntime:
 
     def active_liquidity_sessions(self, source: MarketDataSource, at: datetime) -> Iterator[UUID]:
         """Yield active simulation IDs in bounded pages without retaining a DB lock."""
+        if source == MarketDataSource.SQLITE_HISTORICAL:
+            key = source.value, at.astimezone(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+            cached = self._active_sessions_cache.get(key)
+            if cached is None or monotonic() - cached[0] > 0.5:
+                cached = monotonic(), tuple(self._query_active_sessions(source, at))
+                self._active_sessions_cache = {key: cached}
+            yield from cached[1]
+            return
+        yield from self._query_active_sessions(source, at)
+
+    def _query_active_sessions(self, source: MarketDataSource, at: datetime) -> Iterator[UUID]:
         cursor = None
         while True:
             with self._session_factory() as session:
@@ -583,6 +597,9 @@ class SharedRuntime:
             return self._historical_config_blocker
         if symbol.upper() not in self._historical_execution_symbols:
             return "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED"
+        if self.historical is not None and self.historical.seek_target is not None:
+            # No new orders while the clock fast-forwards (or prepares the chosen start session).
+            return "HISTORICAL_CLOCK_SEEKING"
         code = self.auction_code(now)
         if code is not None:
             # Periodic auction: accept and reserve now, execute at the recorded auction match. The symbol needs an

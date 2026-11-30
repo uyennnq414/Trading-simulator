@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from time import monotonic
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -60,6 +61,21 @@ def _render_orders() -> None:
         trading_terminal.render(embedded=True)
 
 
+_VN = ZoneInfo("Asia/Ho_Chi_Minh")
+# Mốc bắt đầu khi mở phiên mô phỏng mới (giờ Việt Nam).
+_START_SESSIONS = {
+    "09:00": "09:00 – 15:00 · cả ngày (từ ATO)",
+    "09:15": "09:15 – 11:30 · khớp liên tục sáng",
+    "13:00": "13:00 – 14:30 · khớp liên tục chiều",
+}
+# Tua nhanh tới đầu các phiên trong ngày (giờ Việt Nam).
+_SEEK_POINTS = (
+    ("09:15", "Sáng", "Khớp lệnh liên tục buổi sáng 09:15–11:30 (sau ATO 09:00–09:15)"),
+    ("11:30", "Nghỉ trưa", "Nghỉ trưa 11:30–13:00"),
+    ("13:00", "Chiều", "Khớp lệnh liên tục buổi chiều 13:00–14:30"),
+    ("14:30", "ATC", "Phiên đóng cửa ATC 14:30–14:45"),
+    ("15:00", "Hết ngày", "Kết thúc ngày giao dịch 15:00; sau đó dùng được nút Đến T+2"),
+)
 _PHASES = {"READY": "Sẵn sàng", "RUNNING": "Đang phát", "PAUSED": "Tạm dừng", "COMPLETED": "Đã kết thúc"}
 _FLAGS = {"ATO": "Phiên mở cửa (ATO)", "LO": "Khớp lệnh liên tục", "CONTINUOUS": "Khớp lệnh liên tục",
           "BREAK": "Nghỉ giữa phiên", "ATC": "Phiên đóng cửa (ATC)", "C": "Đã đóng cửa", "PRE": "Trước giờ giao dịch"}
@@ -98,11 +114,16 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                        "(collect.py). Ngày thiếu quy tắc/lịch có nguồn chỉ xem, không đặt lệnh.")
         else:
             st.caption("Chưa tìm thấy dữ liệu lịch sử trong data/market_data. Chạy python setup.py để cài 6 ngày demo.")
+        start = st.radio(
+            "Vào thẳng phiên", list(_START_SESSIONS), format_func=lambda key: _START_SESSIONS[key],
+            key="switch_start", help="Đồng hồ của phiên mới bắt đầu ngay tại mốc này; dữ liệu trước đó chỉ được đọc "
+                                     "để lấy trạng thái thị trường, không cần phát hay tua.",
+        )
         st.caption("Phiên mới có 1.000.000.000 VND ảo. Lệnh đang chờ của phiên cũ sẽ bị hủy, lịch sử và nghĩa vụ đã phát sinh được giữ nguyên. "
                    "Máy chủ dữ liệu khởi động lại vài giây; trang giữ nguyên kết nối và tự chuyển sang phiên mới.")
         if st.button("Mở phiên mới", type="primary", use_container_width=True, key="switch_apply", disabled=day is None):
             try:
-                schedule_restart(start_arguments(source, day=day, new_session=True))
+                schedule_restart(start_arguments(source, day=day, new_session=True, start=start))
             except (RuntimeError, ValueError, OSError) as exc:
                 st.error(str(exc))
             else:
@@ -168,8 +189,16 @@ def _historical_controls(client: BackendClient) -> None:
         day_text = date.fromisoformat(str(session_data.get("trading_date"))).strftime("%d/%m/%Y")
     except ValueError:
         pass
+    settled_to = ""
+    try:
+        clock_day = datetime.fromisoformat(str(as_of).replace("Z", "+00:00")).astimezone(_VN).date()
+        if day_text and clock_day.strftime("%d/%m/%Y") != day_text:
+            settled_to = f" · đã tới ngày thanh toán {clock_day.strftime('%d/%m/%Y')}"
+    except ValueError:
+        pass
     info.markdown(
         f"<div class='mw-clock'><b>{escape_text(day_text) or '—'}</b> · {escape_text(_PHASES.get(phase, 'Chưa sẵn sàng'))}"
+        f"{escape_text(settled_to)}"
         f"<span>{escape_text(_FLAGS.get(flag, 'Chưa có trạng thái phiên'))} · mốc {escape_text(vi_timestamp(as_of)[-8:] if as_of else '—')}</span></div>",
         unsafe_allow_html=True,
     )
@@ -189,23 +218,50 @@ def _historical_controls(client: BackendClient) -> None:
     refresh_col.button("", icon=":material/refresh:", use_container_width=True, key="clock_refresh",
                        help="Làm mới đến mốc hiện tại")
     if settle_col.button("Đến T+2", disabled=phase != "COMPLETED", use_container_width=True, key="clock_settle",
-                         help="Tiến đồng hồ đến ngày thanh toán của các giao dịch đã khớp"):
+                         help="Tiến đồng hồ đến ngày thanh toán T+2 của các giao dịch đã khớp. "
+                              "Chỉ bật khi ngày giao dịch đã chạy hết tới 15:00 (bấm 'Hết ngày' để tua tới đó)."):
         action = "settlement"
+    seeking = session_data.get("seek_target")
+    now_local = None
+    try:
+        now_local = datetime.fromisoformat(str(as_of).replace("Z", "+00:00")).astimezone(_VN).strftime("%H:%M:%S")
+    except ValueError:
+        pass
+    seek_cols = st.columns([1.1] + [1] * len(_SEEK_POINTS), vertical_alignment="center")
+    seek_cols[0].markdown("<div class='mw-seek-label'>Tua nhanh tới</div>", unsafe_allow_html=True)
+    target = None
+    for column, (at, label, hint) in zip(seek_cols[1:], _SEEK_POINTS):
+        passed = now_local is not None and now_local >= at + ":00"
+        if column.button(f"{at} {label}", key=f"clock_seek_{at}", use_container_width=True, help=hint,
+                         disabled=blocked or passed or bool(seeking)):
+            action, target = "seek", at
+    if seeking:
+        try:
+            label = datetime.fromisoformat(str(seeking).replace("Z", "+00:00")).astimezone(_VN).strftime("%H:%M")
+        except ValueError:
+            label = ""
+        st.caption(f"Đang tua tới {label}: hệ thống xử lý lần lượt mọi dữ liệu và lệnh chờ trên đường đi, "
+                   "có thể mất vài phút. Bấm Dừng để dừng tại mốc đã tới.")
     if phase == "RUNNING" and session_data.get("speed") not in (None, speed):
         # Changing x1/x5/x10 while playing applies at once (no extra click on Phát).
         action = action or "play"
     if action:
-        response = client.post("/simulation/sessions/clock", json_body={"action": action, "speed": speed})
+        body = {"action": action, "speed": speed} | ({"target": target} if target else {})
+        response = client.post("/simulation/sessions/clock", json_body=body)
         if response.ok and isinstance(response.data, dict):
             st.session_state["historical_clock_notice"] = response.data.get("settlement_status")
             # Play/Pause changes whether the page auto-refreshes: one quick full run applies that.
-            st.rerun(scope="fragment" if action == "play" and phase == "RUNNING" else "app")
+            st.rerun(scope="fragment" if action in {"play", "seek"} and phase == "RUNNING" else "app")
         else:
             st.warning("Thao tác chưa khả dụng cho phiên đang xem (cần phiên mô phỏng có ghi nghiệp vụ).")
     notice = st.session_state.pop("historical_clock_notice", None)
     if notice:
-        st.info({"NO_PENDING": "Chưa phát sinh nghĩa vụ thanh toán.", "NEEDS_CALENDAR": "Chưa đủ lịch thanh toán.",
-                 "SETTLED": "Đã xử lý nghĩa vụ đến hạn T+2."}.get(notice, "Chưa thể hoàn tất thanh toán."))
+        st.info({"NO_PENDING": "Không có giao dịch nào chờ thanh toán T+2: phiên chưa có lệnh khớp, hoặc các nghĩa vụ "
+                               "đã được thanh toán.",
+                 "NEEDS_CALENDAR": "Chưa đủ lịch thanh toán cho ngày đến hạn (xem config/ngay_nghi.json).",
+                 "SETTLED": "Đã tiến tới ngày thanh toán T+2 và tất toán các nghĩa vụ đến hạn. "
+                            "Xem trang Portfolio, mục Nghĩa vụ thanh toán T+2."}.get(
+            notice, "Chưa thể hoàn tất thanh toán."))
     if session_data.get("playback_reason"):
         st.warning("Đọc dữ liệu bị gián đoạn. Trang đang giữ mốc đã đọc; mở lại phiên để tiếp tục.")
     if st.session_state.get("mw_auto_refresh") and phase != "RUNNING":
