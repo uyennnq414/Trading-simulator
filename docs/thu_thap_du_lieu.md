@@ -83,6 +83,7 @@ collect.bat start                       # chạy tự động mỗi ngày giao d
 collect.bat start --background          # chạy nền, log ở logs/collector
 collect.bat stop                        # dừng an toàn
 collect.bat history                     # SSI: tải bù OHLCV/tổng hợp/trần sàn (biểu đồ 1 tháng)
+collect.bat history --overwrite         # như trên, ghi lại file bổ sung đã có
 collect.bat check 2026-11-25            # kiểm tra chất lượng + tương thích, không công bố
 collect.bat publish 2026-11-25          # kiểm tra rồi công bố (dùng khi công bố tự động bị từ chối)
 ```
@@ -138,7 +139,7 @@ Không cần sửa mã, chạy migration hay thao tác tay:
 - **Mở ngày mới.** Ngày mới xuất hiện trong **Đổi ngày mô phỏng** và có thể mở bằng `start.bat --historical-at YYYY-MM-DDT09:00:00+07:00 --confirm-switch`.
 - **Đăng ký mã.** Khi mở một ngày, backend tự đăng ký (insert-only) các mã VN30 của ngày đó vào danh mục chứng khoán. Hồ sơ đã có không bị sửa.
 - **Bảng giá, biên độ, phiên, chỉ số.** Dữ liệu này đọc từ file ngày.
-- **OHLCV/Summary.** Đọc từ file bổ sung SSI (45 ngày tới ngày giao dịch) để vẽ biểu đồ 1 tháng.
+- **OHLCV/Summary.** Đọc từ file bổ sung SSI (45 ngày tới ngày giao dịch) để vẽ biểu đồ 1 tháng. `collect.bat history` ghi file bổ sung cho **mọi** ngày mô phỏng: 6 ngày demo, ngày SSI và ngày NEO đã công bố. Rổ VN30 lấy từ chính file ngày. File đã có thì giữ nguyên, trừ khi thêm `--overwrite`.
 - **Quy tắc và lịch.** Lấy từ cấu hình HOSE dùng chung ([lich_va_quy_tac.md](lich_va_quy_tac.md)): quy tắc hiệu lực từ 05/05/2025, lịch đầy đủ cho các năm khai báo trong `nam_day_du` (hiện là 2026). Ngoài phạm vi lịch đầy đủ là `NEEDS_CALENDAR`; không suy diễn ngày nghỉ.
 
 ## Giới hạn đã biết (BLOCKED / cần quyết định)
@@ -146,7 +147,7 @@ Không cần sửa mã, chạy migration hay thao tác tay:
 - **Lịch chỉ đầy đủ cho năm 2026.** `ngay_nghi.json` chưa có ngày nghỉ năm 2025 và mới có 01/01/2027. Vì vậy 05/05–31/12/2025 và từ 01/01/2027 là `NEEDS_CALENDAR`: ngày trong khoảng này chỉ để xem, và nghĩa vụ T+2 vượt sang 2027 chờ bổ sung lịch. Bổ sung theo [lich_va_quy_tac.md](lich_va_quy_tac.md), không cần sửa mã.
 - **NEO:**
   - Bộ thu thập NEO không có luồng khớp lệnh (Trade), nên khớp chỉ theo bảng giá.
-  - NEO không có API lịch sử OHLCV/tổng hợp ngày trong mã đã tích hợp. `collect.bat history` báo BLOCKED với NEO, và ngày NEO không có file bổ sung OHLCV/Summary.
+  - NEO không có API lịch sử OHLCV/tổng hợp ngày trong mã đã tích hợp. `collect.bat history` cần `DATA_PROVIDER=SSI` và khóa SSI. Khi chạy với SSI, lệnh này vẫn ghi file bổ sung cho các ngày NEO đã công bố.
   - Chưa đối chiếu độc lập đơn vị giữa SSI và NEO. Bộ thu thập chuẩn hóa về VND/cổ phiếu theo `normalize.py` (tài liệu NEO: giá VNĐ số nguyên). Manifest ghi rõ điều này.
 - **Trần/sàn tạm của SSI.** Khi SSI chưa công bố masterdata lúc 08:55, bộ thu thập SSI tạm tính trần/sàn ±7% từ giá đóng cửa phiên trước (giữ nguyên hành vi OrderTempo) và hỏi lại masterdata mỗi 2 phút cho tới khi có số chính thức.
 - **Chỉ số tạm của SSI.** Điểm chỉ số dùng giá trị sàn tính khi máy chủ gửi. Khi máy chủ không gửi, điểm được ước tính (nguồn `ssi_uoc`) và chỉ dùng để hiển thị.

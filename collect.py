@@ -7,6 +7,8 @@ Chạy độc lập với backend/frontend; bản demo sáu ngày không cần l
     python collect.py start --background     như trên, chạy nền; log ở logs/collector
     python collect.py stop                   dừng an toàn (ghi nốt, đóng kết nối, nhả khóa)
     python collect.py history                SSI: tải bù lịch sử OHLCV/tổng hợp cho biểu đồ 1 tháng
+                                             (ghi file bổ sung cho mọi ngày mô phỏng: demo, SSI, NEO)
+    python collect.py history --date 2026-11-17 --overwrite   tải tới phiên 17/11, ghi lại file bổ sung
     python collect.py check 2026-11-25       kiểm tra chất lượng + tương thích, không công bố
     python collect.py publish 2026-11-25     kiểm tra rồi công bố vào kho Historical (không ghi đè)
 
@@ -80,6 +82,8 @@ def main() -> int:
     sub.add_parser("status", help="Trạng thái bộ thu thập và kho dữ liệu.")
     history = sub.add_parser("history", help="SSI: tải bù lịch sử OHLCV/tổng hợp ngày (biểu đồ 1 tháng).")
     history.add_argument("--date", type=_day, help="Phiên mốc (mặc định: phiên gần nhất đã kết thúc).")
+    history.add_argument("--overwrite", action="store_true",
+                         help="Ghi lại file bổ sung đã có (ví dụ lần trước SSI chưa trả đủ nến ngày).")
     for name, text in (("check", "Kiểm tra một ngày đã thu (không công bố)."),
                        ("publish", "Kiểm tra rồi công bố một ngày vào kho Historical.")):
         command = sub.add_parser(name, help=text)
@@ -132,13 +136,8 @@ def main() -> int:
                       "Tải bù lịch sử chỉ hỗ trợ DATA_PROVIDER=SSI.")
                 return 2
             result = asyncio.run(P.ssi_history(args.date, end_of_day=False))
-            published = sorted(p.stem for p in P.published_dir("SSI").glob("????-??-??.sqlite")) \
-                if P.published_dir("SSI").is_dir() else []
-            result["supplements"] = {}
-            for stem in published:
-                day = date.fromisoformat(stem)
-                basket, _ = P.vn30_basket(P.published_dir("SSI") / f"{stem}.sqlite", day)
-                result["supplements"][stem] = P.build_ssi_supplement(day, basket)
+            # Nến ngày cho biểu đồ 1 tháng của mọi ngày mô phỏng (demo, SSI, NEO), không chỉ ngày SSI đã công bố.
+            result["supplements"] = P.history_supplements(overwrite=args.overwrite)
             print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
             return 0
         if args.command == "check":

@@ -373,13 +373,13 @@ def _ssi_day(iso: str) -> str:
     return iso.replace("-", "/")
 
 
-def build_ssi_supplement(day: date, basket: list[str]) -> dict:
+def build_ssi_supplement(day: date, basket: list[str], *, overwrite: bool = False) -> dict:
     """Ghi YYYY-MM-DD_supplement_ssi.sqlite từ ssi_lich_su.sqlite (đã tải): nến ngày và tổng hợp ngày của rổ VN30
     trong `OHLCV_LOOKBACK_DAYS` ngày tới `day`, tham chiếu/trần/sàn từ bảng tran_san. Chỉ trường SSI trả về."""
     history = work_dir("SSI") / "ssi_lich_su.sqlite"
     destination = published_dir("SSI") / f"{day.isoformat()}_supplement_ssi.sqlite"
-    if destination.exists():
-        return {"file": _relative(destination), "status": "ĐÃ CÓ (không ghi đè)"}
+    if destination.exists() and not overwrite:
+        return {"file": _relative(destination), "status": "ĐÃ CÓ (không ghi đè; thêm --overwrite để ghi lại)"}
     if not history.is_file() or not basket:
         return {"status": "BỎ QUA", "reason": "Chưa có lịch sử SSI hoặc rổ VN30."}
     start = (day - timedelta(days=OHLCV_LOOKBACK_DAYS)).isoformat()
@@ -433,12 +433,29 @@ def build_ssi_supplement(day: date, basket: list[str]) -> dict:
         out.executemany("INSERT OR IGNORE INTO ohlcv VALUES (?,?,?,?,?)", ohlcv_rows)
         out.executemany("INSERT OR IGNORE INTO securities_summary VALUES (?,?,?,?)", summary_rows)
         out.commit()
-    try:
-        _place(prepared, destination)
-    except FileExistsError:
-        return {"file": _relative(destination), "status": "ĐÃ CÓ (không ghi đè)"}
+    if overwrite:
+        prepared.replace(destination)  # file bổ sung chỉ để hiển thị biểu đồ, ghi lại an toàn
+    else:
+        try:
+            _place(prepared, destination)
+        except FileExistsError:
+            return {"file": _relative(destination), "status": "ĐÃ CÓ (không ghi đè)"}
     return {"file": _relative(destination), "status": "ĐÃ GHI", "ohlcv": len(ohlcv_rows),
             "securities_summary": len(summary_rows)}
+
+
+def history_supplements(only: date | None = None, *, overwrite: bool = False) -> dict:
+    """Ghi file bổ sung nến ngày (biểu đồ 1 tháng) cho MỌI ngày mô phỏng có trong kho Historical:
+    6 ngày demo (data/market_data), ngày đã công bố của SSI và của NEO. Rổ VN30 lấy từ chính file ngày."""
+    from trading_simulator.data.ingestion.historical_data_loader import HistoricalDataLoader
+
+    result: dict = {}
+    for day, path in HistoricalDataLoader().files():
+        if path.stem != day.isoformat() or (only is not None and day != only):
+            continue                                    # bỏ file bổ sung, chỉ lấy file ngày
+        basket, _ = vn30_basket(path, day)
+        result[day.isoformat()] = build_ssi_supplement(day, basket, overwrite=overwrite)
+    return result
 
 
 async def ssi_history(day: date | None, *, end_of_day: bool, should_stop=lambda: False) -> dict:
