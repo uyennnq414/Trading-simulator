@@ -452,7 +452,7 @@ def _stock_chart(client: BackendClient, row: dict[str, Any]) -> None:
             for point in points if point.get("last_price")
         ])
         if frame.empty:
-            st.markdown("<div class='mw-empty'>Chưa có giao dịch khớp trong ngày tại mốc đang xem (ngày 04/11 không có dữ liệu Trade).</div>",
+            st.markdown("<div class='mw-empty'>Chưa có giao dịch khớp trong ngày tại mốc đang xem.</div>",
                         unsafe_allow_html=True)
             return
         bars = frame.set_index("at").resample("1min").agg({"price": ["first", "max", "min", "last"], "qty": "sum"}).dropna()

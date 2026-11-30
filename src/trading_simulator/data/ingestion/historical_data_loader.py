@@ -26,7 +26,7 @@ INDEX_CODES = ("VNINDEX", "VN30")
 BATCH_SIZE = 512
 # Six packaged demo days (data/market_data/*.sqlite). Kept for reference and reporting only: playback, display and
 # matching no longer gate on this list. Further days are discovered from the published provider directories below.
-DEMO_DAYS = tuple(date(2026, 11, day) for day in (4, 6, 9, 11, 13, 17))
+DEMO_DAYS = tuple(date(2026, 11, day) for day in (9, 10, 11, 12, 13, 17))
 # Days published by the optional collector (scripts collect.py), one provider per day. Files appear here only after
 # the collector finished writing and the publish checks passed; the copy is atomic and never overwritten.
 PUBLISHED_PROVIDERS = ("SSI", "NEO")

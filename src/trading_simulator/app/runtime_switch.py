@@ -29,7 +29,7 @@ LOG_FILE = PROJECT_ROOT / ".local" / "runtime-switch.log"
 
 
 def historical_days() -> tuple[date, ...]:
-    """Days in the Historical store: the six packaged demo days plus days published by collect.py."""
+    """Days in the Historical store: the packaged demo days plus days published by collect.py."""
     from trading_simulator.data.ingestion.historical_data_loader import HistoricalDataLoader
 
     return HistoricalDataLoader().available_days()

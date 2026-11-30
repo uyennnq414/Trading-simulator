@@ -19,8 +19,8 @@ STANDARD = (3, 12, 10)
 VENV = ROOT / ".venv"
 DEMO_ASSETS = ROOT / "data_sample" / "historical_demo"
 DEMO_ARCHIVES = (
-    "2026-11-04.sqlite", "2026-11-06.sqlite", "2026-11-09.sqlite",
-    "2026-11-11.sqlite", "2026-11-13.sqlite", "2026-11-17.sqlite",
+    "2026-11-09.sqlite", "2026-11-10.sqlite", "2026-11-11.sqlite",
+    "2026-11-12.sqlite", "2026-11-13.sqlite", "2026-11-17.sqlite",
     "2026-11-17_supplement_demo.sqlite",
     # Official VN30 constituents (verified, effective 2025-11-26..2026-11-26) and
     # the 27/11 index/flag observations.

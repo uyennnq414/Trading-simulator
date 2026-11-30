@@ -68,9 +68,8 @@ Danh sách lấy từ `luat_hose.json` (`phien[].lenh`, `phien[].huy`, kế th�
   - Lỗi ở bất kỳ bước nào làm toàn bộ được hoàn tác.
   - Khi khởi động lại, hệ thống nạp các dấu đã lưu nên không khớp lặp và không chặn nhầm phiên liên tục.
 - **Điều kiện dữ liệu** xét theo từng mã, từng phiên và từng ngày, không cố định danh sách ngày:
-  - 09, 11, 13, 17/11/2026 đủ dữ liệu cho cả 30 mã VN30;
-  - 06/11/2026 chỉ có Trade của ACB và BID;
-  - 04/11/2026 không có Trade.
+  - 09, 11, 12, 13, 17/11/2026 đủ dữ liệu ATO và ATC cho cả 30 mã VN30;
+  - 10/11/2026 có ATO; Trade dừng lúc 14:29:21 nên không có khớp ATC, lệnh ATC ngày này bị từ chối (thiếu dữ liệu phiên định kỳ).
 
   Mã hoặc ngày thiếu dữ liệu vẫn hiển thị dữ liệu phiên định kỳ, nhưng khóa đặt lệnh trong phiên đó và ghi lý do.
 

@@ -1,6 +1,6 @@
 """Bộ thu thập dữ liệu thị trường (tùy chọn) cho Trading Simulator: SSI hoặc NEO, không chạy song song.
 
-Chạy độc lập với backend/frontend; bản demo sáu ngày không cần lệnh này.
+Chạy độc lập với backend/frontend; bản demo không cần lệnh này.
 
     python collect.py status                 trạng thái, ngày đã thu, ngày đã công bố
     python collect.py start                  thu tự động 08:55–15:05 mỗi ngày giao dịch (giữ cửa sổ mở)

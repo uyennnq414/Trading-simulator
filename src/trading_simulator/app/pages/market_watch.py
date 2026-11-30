@@ -110,10 +110,10 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                 "Ngày mô phỏng", days, index=days.index(current_day) if current_day in days else len(days) - 1,
                 format_func=lambda value: value.strftime("%d/%m/%Y"), key="switch_day",
             )
-            st.caption("Danh sách gồm 6 ngày demo và các ngày đã thu thập, kiểm tra đạt và công bố tự động "
+            st.caption("Danh sách gồm các ngày demo và các ngày đã thu thập, kiểm tra đạt và công bố tự động "
                        "(collect.py). Ngày thiếu quy tắc/lịch có nguồn chỉ xem, không đặt lệnh.")
         else:
-            st.caption("Chưa tìm thấy dữ liệu lịch sử trong data/market_data. Chạy python setup.py để cài 6 ngày demo.")
+            st.caption("Chưa tìm thấy dữ liệu lịch sử trong data/market_data. Chạy install.bat (python setup.py) để cài các ngày demo.")
         start = st.radio(
             "Vào thẳng phiên", list(_START_SESSIONS), format_func=lambda key: _START_SESSIONS[key],
             key="switch_start", help="Đồng hồ của phiên mới bắt đầu ngay tại mốc này; dữ liệu trước đó chỉ được đọc "

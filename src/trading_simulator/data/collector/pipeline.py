@@ -3,7 +3,7 @@
 
 Phạm vi: chỉ HOSE, tập trung VN30; chỉ gọi API dữ liệu thị trường (không có đường dẫn đặt lệnh nào).
 Dữ liệu thu được KHÔNG đi thẳng vào Matching Engine: bộ thu thập chỉ ghi vào thư mục làm việc, sau khi ghi xong và
-kiểm tra chất lượng đạt thì bản sao mới được công bố vào kho Historical, nơi Historical Replay đọc như sáu ngày demo.
+kiểm tra chất lượng đạt thì bản sao mới được công bố vào kho Historical, nơi Historical Replay đọc như các ngày demo.
 
 Một nhà cung cấp tại một thời điểm (DATA_PROVIDER = DISABLED | SSI | NEO, mặc định DISABLED):
 - Chỉ xác thực và kết nối nhà cung cấp đã chọn. Không chạy SSI và NEO song song, không tự chuyển nguồn khi lỗi.
@@ -515,7 +515,7 @@ def build_ssi_supplement(day: date, basket: list[str], *, overwrite: bool = Fals
 
 def history_supplements(only: date | None = None, *, overwrite: bool = False) -> dict:
     """Ghi file bổ sung nến ngày (biểu đồ 1 tháng) cho MỌI ngày mô phỏng có trong kho Historical:
-    6 ngày demo (data/market_data), ngày đã công bố của SSI và của NEO. Rổ VN30 lấy từ chính file ngày."""
+    các ngày demo (data/market_data), ngày đã công bố của SSI và của NEO. Rổ VN30 lấy từ chính file ngày."""
     from trading_simulator.data.ingestion.historical_data_loader import HistoricalDataLoader
 
     result: dict = {}
