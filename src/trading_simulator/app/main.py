@@ -64,7 +64,7 @@ async def switch_historical_session(app: FastAPI, as_of: datetime) -> None:
     Same steps as a start with --confirm-switch: archive the current simulation (pending orders cancelled, history
     and obligations kept), open a fresh 1 tỷ VND session, register the day's equities, then replace the clock and the
     matching runtime. Requests read app.state on every call, so they move to the new day at once."""
-    if app.state.read_only_startup or app.state.historical_adapter is None:
+    if app.state.historical_adapter is None or not getattr(app.state, "historical_switch_allowed", False):
         raise RuntimeError("HISTORICAL_SWITCH_UNAVAILABLE")
     async with _SWITCH_LOCK:
         old = app.state.historical_adapter
@@ -103,6 +103,7 @@ async def switch_historical_session(app: FastAPI, as_of: datetime) -> None:
         new.on_complete = _close_orders_at_end(new)
         app.state.historical_adapter = new
         app.state.shared_runtime = runtime
+        app.state.read_only_startup = False  # a simulation of this day is open now: business writes allowed
         new.start_at_session()
 
 
@@ -139,6 +140,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         read_only_startup = True
         logging.getLogger(__name__).warning("SCHEMA_UPGRADE_REQUIRED")
     switch_key = os.getenv("TRADING_SIMULATOR_CONFIRM_SWITCH")
+    # Read-only only because no simulation is open for this day yet (fresh install, other day last time):
+    # "Đổi ngày mô phỏng" may still open one in-process. Every other read-only reason keeps blocking writes.
+    switch_allowed = historical and not read_only_startup
     if historical and not read_only_startup and not switch_key:
         adapter = app.state.historical_adapter
         with SessionFactory() as session:
@@ -155,6 +159,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                         adapter.restore_checkpoint(checkpoint)
             except (ConfigError, SQLAlchemyError, ValueError):
                 read_only_startup = True
+                switch_allowed = False
                 logging.getLogger(__name__).warning("HISTORICAL_SCOPE_RESUME_UNAVAILABLE")
     if switch_key and not read_only_startup:
         clock = app.state.historical_adapter.now if historical else lambda: datetime.now(UTC)
@@ -202,6 +207,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.ssi_adapter = ssi_adapter
     app.state.ssi_stream = ssi_stream
     app.state.read_only_startup = read_only_startup
+    app.state.historical_switch_allowed = switch_allowed
     app.state.schema_ready = schema_ready
     if historical and not read_only_startup:
         historical_adapter = app.state.historical_adapter

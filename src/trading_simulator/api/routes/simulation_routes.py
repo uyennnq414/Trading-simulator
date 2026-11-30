@@ -114,7 +114,9 @@ async def switch_historical_day(command: SwitchCommand, request: Request) -> dic
     """Open a new simulation for ``day`` starting at ``start`` (giờ VN) without restarting the API process."""
     from trading_simulator.app.main import switch_historical_session
 
-    if getattr(request.app.state, "historical_adapter", None) is None or request.app.state.read_only_startup:
+    if getattr(request.app.state, "historical_adapter", None) is None or not getattr(
+        request.app.state, "historical_switch_allowed", False,
+    ):
         raise HTTPException(status_code=409, detail="HISTORICAL_SWITCH_UNAVAILABLE")
     if command.day not in request.app.state.historical_adapter.playback_days:
         raise HTTPException(status_code=422, detail="HISTORICAL_DAY_UNAVAILABLE")
