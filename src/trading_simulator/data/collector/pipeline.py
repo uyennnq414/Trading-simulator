@@ -349,6 +349,53 @@ _SUMMARY_FIELDS = {        # cột ssi_lich_su.ngay_ma -> tên trường SSI sec
     "nn_gt_ban": "totalForeignSellValue", "room_con": "remainForeignRoom", "room_tong": "totalForeignRoom",
     "kl_tt": "totalDeal", "gt_tt": "totalDealValue",
 }
+_ADJUSTED_PRICES = {"mo", "cao", "thap", "dong", "tb"}   # SSI trả các giá này đã điều chỉnh theo quyền về sau
+
+
+def _adjustment_factors(summary: list, bands: dict) -> dict:
+    """Hệ số điều chỉnh quyền SSI áp lên giá lịch sử của từng mã-ngày, suy từ tham chiếu THỰC TẾ (bảng tran_san).
+
+    SSI trả giá lịch sử đã điều chỉnh theo các sự kiện quyền xảy ra tới lúc tải: giá(d) = giá thực(d) x F(d).
+    Tham chiếu thực của ngày d = đóng cửa thực phiên trước (đã tính sự kiện ngày d nếu có), nên
+    F(d) = đóng cửa điều chỉnh phiên trước / tham chiếu thực(d). F chỉ đổi ở ngày GDKHQ, nên ngày thiếu số liệu
+    lấy hệ số của ngày gần nhất phía sau (rồi phía trước). Không đủ căn cứ thì không điều chỉnh (hệ số None)."""
+    close_at = list(_SUMMARY_FIELDS).index("dong") + 2
+    by_symbol: dict[str, list] = {}
+    for row in summary:
+        by_symbol.setdefault(row[0], []).append(row)
+    factors: dict = {}
+    for symbol, rows in by_symbol.items():
+        rows.sort(key=lambda row: row[1])
+        known: dict[str, float] = {}
+        for previous, row in zip(rows, rows[1:]):
+            reference = (bands.get((symbol, row[1])) or (None,))[0]
+            adjusted_close = previous[close_at]
+            if reference and adjusted_close and reference > 0 and adjusted_close > 0:
+                ratio = adjusted_close / reference
+                known[row[1]] = 1.0 if abs(ratio - 1) < 0.0005 else ratio
+        if not known:
+            continue
+        carried, days = None, [row[1] for row in rows]
+        for ngay in reversed(days):
+            carried = known.get(ngay, carried)
+            if carried is not None:
+                factors[(symbol, ngay)] = carried
+        carried = None
+        for ngay in days:
+            if (symbol, ngay) in factors:
+                carried = factors[(symbol, ngay)]
+            elif carried is not None:
+                factors[(symbol, ngay)] = carried
+    return factors
+
+
+def _unadjust(value, factor):
+    """Giá thực = giá điều chỉnh / hệ số, làm tròn tới 10 VND (bước giá nhỏ nhất HOSE)."""
+    if value is None or not factor or factor == 1.0:
+        return value
+    return round(value / factor / 10) * 10
+
+
 _SUPPLEMENT_SCHEMA = """
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE ohlcv (
@@ -392,28 +439,49 @@ def build_ssi_supplement(day: date, basket: list[str], *, overwrite: bool = Fals
                               AND ngay BETWEEN ? AND ? ORDER BY ngay, symbol""", (*symbols, start, day.isoformat()))
         bars = bars.fetchall()
         cols = ["symbol", "ngay", *_SUMMARY_FIELDS]
+        # thêm vài tuần trước cửa sổ: cần đóng cửa phiên liền trước để tính hệ số điều chỉnh của ngày đầu
+        early = (day - timedelta(days=OHLCV_LOOKBACK_DAYS + 20)).isoformat()
         summary = db.execute(f"""SELECT {','.join(cols)} FROM ngay_ma WHERE symbol IN ({basket_slots})
-                                 AND ngay BETWEEN ? AND ? ORDER BY ngay, symbol""", (*basket, start, day.isoformat()))
+                                 AND ngay BETWEEN ? AND ? ORDER BY ngay, symbol""", (*basket, early, day.isoformat()))
         summary = summary.fetchall()
         bands = {(r[0], r[1]): r[2:] for r in db.execute(
             f"""SELECT symbol, ngay, tham_chieu, tran, san FROM tran_san WHERE symbol IN ({basket_slots})
-                AND ngay BETWEEN ? AND ?""", (*basket, start, day.isoformat()))}
+                AND ngay BETWEEN ? AND ?""", (*basket, early, day.isoformat()))}
+    factors = _adjustment_factors(summary, bands)
+    summary = [row for row in summary if row[1] >= start]
     ohlcv_rows, summary_rows = [], []
     for symbol, ngay, o, h, low, c, v in bars:
         stamp = loaded.get(("nen_ngay", symbol))
         if not stamp:
             continue
+        o, h, low, c = (_unadjust(x, factors.get((symbol, ngay))) for x in (o, h, low, c))
         body = {"symbol": symbol, "tradingDate": _ssi_day(ngay), "open": _text(o), "high": _text(h),
                 "low": _text(low), "close": _text(c), "volume": _text(v)}
         ohlcv_rows.append((symbol, ngay, "1d", stamp, json.dumps({k: x for k, x in body.items() if x is not None},
                                                                   sort_keys=True)))
+    # SSI dailyOhlc có thể không trả nến cổ phiếu (NO_DATA) trong khi securitiesSummary có đủ mở/cao/thấp/đóng/KL
+    # khớp của phiên: dựng nến ngày từ đó cho mã-ngày chưa có nến, không thay nến dailyOhlc đã có.
+    have = {(row[0], row[1]) for row in ohlcv_rows}
+    position = {name: index for index, name in enumerate(_SUMMARY_FIELDS)}
+    for row in summary:
+        symbol, ngay, values = row[0], row[1], row[2:]
+        stamp = loaded.get(("ngay_ma", symbol))
+        o, h, low, c, v = (values[position[key]] for key in ("mo", "cao", "thap", "dong", "kl_khop"))
+        if (symbol, ngay) in have or not stamp or not all(x and x > 0 for x in (o, h, low, c)) or v is None:
+            continue
+        o, h, low, c = (_unadjust(x, factors.get((symbol, ngay))) for x in (o, h, low, c))
+        body = {"symbol": symbol, "tradingDate": _ssi_day(ngay), "open": _text(o), "high": _text(h),
+                "low": _text(low), "close": _text(c), "volume": _text(v), "derivedFrom": "securitiesSummary"}
+        ohlcv_rows.append((symbol, ngay, "1d", stamp, json.dumps(body, sort_keys=True)))
     for row in summary:
         symbol, ngay, values = row[0], row[1], row[2:]
         stamp = loaded.get(("ngay_ma", symbol))
         if not stamp:
             continue
         body = {"symbol": symbol, "tradingDate": _ssi_day(ngay)}
-        body.update({wire: _text(x) for wire, x in zip(_SUMMARY_FIELDS.values(), values) if x is not None})
+        factor = factors.get((symbol, ngay))
+        body.update({wire: _text(_unadjust(x, factor) if name in _ADJUSTED_PRICES else x)
+                     for (name, wire), x in zip(_SUMMARY_FIELDS.items(), values) if x is not None})
         ref, ceiling, floor = bands.get((symbol, ngay), (None, None, None))
         body.update({k: _text(x) for k, x in (("refPrice", ref), ("ceiling", ceiling), ("floor", floor))
                      if x is not None})
@@ -441,6 +509,7 @@ def build_ssi_supplement(day: date, basket: list[str], *, overwrite: bool = Fals
         except FileExistsError:
             return {"file": _relative(destination), "status": "ĐÃ CÓ (không ghi đè)"}
     return {"file": _relative(destination), "status": "ĐÃ GHI", "ohlcv": len(ohlcv_rows),
+            "stocks_with_bars": len({row[0] for row in ohlcv_rows} - set(INDEXES)),
             "securities_summary": len(summary_rows)}
 
 

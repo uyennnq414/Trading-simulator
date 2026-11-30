@@ -552,6 +552,13 @@ class HistoricalDataLoader:
                         }
 
 
+def _actual_prices(body: dict) -> bool:
+    try:
+        return all(Decimal(str(body[field])) % 10 == 0 for field in ("open", "high", "low", "close"))
+    except (KeyError, ArithmeticError, ValueError):
+        return False
+
+
 class SQLiteMarketDataAdapter:
     """Historical clock and display adapter. Simulation depth is kept separate."""
 
@@ -1103,10 +1110,13 @@ class SQLiteMarketDataAdapter:
                     stamp = row["received_at"]
                     if not isinstance(stamp, str):
                         continue
-                    if selected is None or stamp < selected[0]:
-                        selected = stamp, body
+                    # HOSE prices are whole multiples of 10 VND. A bar with fractional prices was adjusted by the
+                    # provider for later corporate actions: rank it after an actual-price bar of the same day.
+                    rank = (0 if table != "ohlcv" or _actual_prices(body) else 1, stamp)
+                    if selected is None or rank < selected[0]:
+                        selected = rank, body
                         conflict = False
-                    elif stamp == selected[0] and body != selected[1]:
+                    elif rank == selected[0] and body != selected[1]:
                         conflict = True
                 if selected is not None and not conflict:
                     yield symbol, day, selected[1]

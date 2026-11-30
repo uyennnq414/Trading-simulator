@@ -84,6 +84,8 @@ def main() -> int:
     history.add_argument("--date", type=_day, help="Phiên mốc (mặc định: phiên gần nhất đã kết thúc).")
     history.add_argument("--overwrite", action="store_true",
                          help="Ghi lại file bổ sung đã có (ví dụ lần trước SSI chưa trả đủ nến ngày).")
+    history.add_argument("--offline", action="store_true",
+                         help="Không gọi SSI: chỉ dựng lại file bổ sung từ data/collector/SSI/ssi_lich_su.sqlite đã có.")
     for name, text in (("check", "Kiểm tra một ngày đã thu (không công bố)."),
                        ("publish", "Kiểm tra rồi công bố một ngày vào kho Historical.")):
         command = sub.add_parser(name, help=text)
@@ -135,7 +137,7 @@ def main() -> int:
                 print("BLOCKED: bộ thu thập NEO đã tích hợp không có API lịch sử OHLCV/tổng hợp ngày. "
                       "Tải bù lịch sử chỉ hỗ trợ DATA_PROVIDER=SSI.")
                 return 2
-            result = asyncio.run(P.ssi_history(args.date, end_of_day=False))
+            result = {} if args.offline else asyncio.run(P.ssi_history(args.date, end_of_day=False))
             # Nến ngày cho biểu đồ 1 tháng của mọi ngày mô phỏng (demo, SSI, NEO), không chỉ ngày SSI đã công bố.
             result["supplements"] = P.history_supplements(overwrite=args.overwrite)
             print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
