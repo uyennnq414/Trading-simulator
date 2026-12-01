@@ -18,7 +18,7 @@ Tài liệu chi tiết:
 
 1. **Cài Python 3.12** (bản 3.12.10 trở lên) từ [python.org/downloads](https://www.python.org/downloads/). Khi cài, tick **"Add python.exe to PATH"**. Chỉ làm một lần.
 2. **Lấy mã nguồn** bằng một trong hai cách:
-   - Git: `git clone https://github.com/uyennnq414/Trading-simulator.git`
+   - git clone 
    - Hoặc trên GitHub chọn **Code → Download ZIP** rồi giải nén.
 3. **Bấm đúp `install.bat`**, chờ tới khi thấy "Cài đặt hoàn tất", rồi **bấm đúp `start.bat`**. Trình duyệt tự mở [http://127.0.0.1:8501](http://127.0.0.1:8501).
 
