@@ -51,7 +51,7 @@ def render() -> None:
 
     status, session_id, account_id, scope_verified = selected_scope()
     if not parse_uuid(session_id) or not parse_uuid(account_id):
-        render_unavailable("Chọn session/account hợp lệ ở sidebar.")
+        render_unavailable("Chưa có phiên mô phỏng đang hoạt động. Ở Market Watch, bấm Đổi ngày mô phỏng → Mở phiên mới.")
         return
 
     with card("pf_current"):

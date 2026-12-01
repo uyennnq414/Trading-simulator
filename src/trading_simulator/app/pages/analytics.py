@@ -34,7 +34,7 @@ def render() -> None:
     )
     _, session_id, account_id, _ = selected_scope()
     if not parse_uuid(session_id) or not parse_uuid(account_id):
-        render_unavailable("Chọn session/account hợp lệ ở sidebar.")
+        render_unavailable("Chưa có phiên mô phỏng đang hoạt động. Ở Market Watch, bấm Đổi ngày mô phỏng → Mở phiên mới.")
         _section("an_returns", "Hiệu suất danh mục", "analytics", _render_return_metrics, {})
         _section("an_pnl", "Lãi/lỗ và chất lượng giao dịch", "coins", _render_pnl_and_trades, {})
         _section("an_attr", "Tỷ trọng tài sản", "pie", _render_attribution, {})

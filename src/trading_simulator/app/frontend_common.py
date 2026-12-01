@@ -360,8 +360,6 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
         if pages:
             for page in pages:
                 st.page_link(page, label=page.title, icon=page.icon, use_container_width=True)
-        with st.expander("Thiết lập phiên mô phỏng", expanded=False):
-            _render_scope_controls(client)
         try:
             app_version = version("trading-simulator")
         except PackageNotFoundError:
@@ -372,94 +370,6 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
             f"<div class='app-version'>v{escape(app_version)}</div>",
             unsafe_allow_html=True,
         )
-
-
-def _session_label(item: dict[str, Any]) -> str:
-    """'SIM-20261113 · ngày 13/11/2026 · Đang hoạt động' instead of a raw UUID."""
-    try:
-        created = datetime.fromisoformat(str(item.get("created_at")).replace("Z", "+00:00"))
-        created = (created if created.tzinfo else created.replace(tzinfo=UTC)).astimezone(_BUSINESS_TZ)
-        name, day = f"SIM-{created:%Y%m%d}", f"ngày {created:%d/%m/%Y}"
-    except ValueError:
-        name, day = short_id(str(item.get("simulation_session_id", ""))), "ngày chưa rõ"
-    return f"{name} · {day} · {display_status(item.get('status'))}"
-
-
-def _load_active_scope(client: BackendClient) -> None:
-    _clear_loaded_scope()
-    result = client.get("/simulation/sessions/current")
-    st.session_state["terminal_active_scope_autoloaded"] = True
-    if result.ok and isinstance(result.data, dict):
-        st.session_state["frontend_owner_id"] = parse_uuid(result.data.get("owner_id"))
-        _store_active_session(result.data)
-    else:
-        st.session_state["frontend_scope_message"] = (
-            "Chưa có phiên mô phỏng đang hoạt động. Ở Market Watch, bấm Đổi ngày mô phỏng → Mở phiên mới."
-        )
-
-
-def _render_scope_controls(client: BackendClient) -> None:
-    """Session/account are chosen from lists: nobody types an ID."""
-    settings = frontend_settings()
-    current = st.session_state.get("frontend_current_session")
-    viewing_old = isinstance(current, dict) and current.get("status") != "ACTIVE"
-    if st.button("Về phiên đang hoạt động" if viewing_old else "Tải lại phiên đang hoạt động",
-                 icon=":material/sync:", use_container_width=True, key="scope_reload"):
-        st.session_state.pop("frontend_history_pick", None)
-        _load_active_scope(client)
-        current = st.session_state.get("frontend_current_session")
-        viewing_old = False
-    if isinstance(current, dict):
-        st.markdown(f"**Phiên đang xem**  \n{escape(_session_label(current))}")
-        choices = st.session_state.get("frontend_account_choices", [])
-        if len(choices) > 1:
-            st.selectbox("Tài khoản mô phỏng", options=choices, key="frontend_active_account_id",
-                         format_func=lambda value: f"Tài khoản cơ sở {short_id(value)}")
-        elif choices:
-            st.caption(f"Tài khoản cơ sở {short_id(choices[0])} · vốn ảo ban đầu 1.000.000.000 VND")
-        else:
-            st.caption("Phiên này chưa có tài khoản.")
-        if viewing_old:
-            st.info("Đang xem lại một phiên đã kết thúc: xem được Portfolio và Analytics, không đặt lệnh.")
-    message = st.session_state.get("frontend_scope_message")
-    if message:
-        st.info(message)
-    elif not isinstance(current, dict):
-        st.info("Chưa có phiên mô phỏng. Ở Market Watch, bấm Đổi ngày mô phỏng → Mở phiên mới.")
-
-    owner = parse_uuid(st.session_state.get("frontend_owner_id") or (current or {}).get("owner_id"))
-    if owner:
-        history = client.get("/simulation/sessions/history", params={"owner_id": owner, "limit": 50})
-        items = [item for item in (history.data if history.ok and isinstance(history.data, list) else [])
-                 if isinstance(item, dict) and item.get("status") != "ACTIVE" and item.get("account_ids")]
-        if items:
-            labels = {str(item["simulation_session_id"]): f"{_session_label(item)} · #{str(item['simulation_session_id'])[:4]}"
-                      for item in items}
-            by_id = {str(item["simulation_session_id"]): item for item in items}
-            picked = st.selectbox("Xem lại phiên cũ", options=[""] + list(labels), key="frontend_history_pick",
-                                  format_func=lambda value: "— Chọn một phiên đã chạy —" if not value else labels[value],
-                                  help="Xem lại số dư, lệnh, NAV và phân tích của một phiên trước đó (chỉ xem).")
-            if picked and picked != str(st.session_state.get("frontend_active_session_id", "")):
-                _store_active_session(by_id[picked])
-                st.rerun()
-
-    st.divider()
-    st.markdown("**Kết nối**")
-    if st.button("Kiểm tra kết nối", use_container_width=True):
-        health = client.get("/health")
-        st.session_state["frontend_health"] = {
-            "ok": health.ok,
-            "checked_at": datetime.now(UTC).isoformat(),
-            "message": health.message,
-        }
-    health_state = st.session_state.get("frontend_health")
-    if not isinstance(health_state, dict):
-        st.caption("Chưa kiểm tra kết nối")
-    elif health_state.get("ok"):
-        st.success("Đã kết nối")
-    else:
-        st.error("Không kết nối được máy chủ dữ liệu. Kiểm tra cửa sổ chạy start.bat.")
-    st.caption(f"Nguồn dữ liệu: **{'SQLite lịch sử' if settings.market_data_source.upper() == 'SQLITE_HISTORICAL' else settings.market_data_source.upper()}**")
 
 
 def selected_scope() -> tuple[str | None, str, str, bool]:
@@ -485,24 +395,30 @@ def selected_scope() -> tuple[str | None, str, str, bool]:
 
 
 def auto_load_active_session(client: BackendClient) -> None:
-    """Read the existing ACTIVE scope once before widgets render on any page."""
-    if st.session_state.get("terminal_active_scope_autoloaded"):
-        return
-    st.session_state["terminal_active_scope_autoloaded"] = True
-    if isinstance(st.session_state.get("frontend_current_session"), dict):
-        return
+    """Trang luôn theo phiên mô phỏng đang hoạt động; không có bước chọn phiên/tài khoản thủ công.
 
-    owner_id = parse_uuid(st.session_state.get("frontend_owner_id", ""))
-    params = {"owner_id": owner_id} if owner_id is not None else None
-    result = client.get("/simulation/sessions/current", params=params)
+    Gọi mỗi lần chạy cả trang (không chạy trong fragment tự làm mới), trước khi tạo widget. Nếu phiên đã đổi
+    (vd. đổi ngày ở tab khác), trang tự chuyển sang phiên mới; máy chủ bận/quá hạn thì giữ phiên đang có.
+    """
+    st.session_state["terminal_active_scope_autoloaded"] = True
+    result = client.get("/simulation/sessions/current")
     st.session_state["terminal_active_scope_result"] = result
     if result.ok and isinstance(result.data, dict):
-        # This function is called before sidebar widgets are created, so it can
-        # initialize the owner selector without modifying a live widget key.
-        owner = parse_uuid(result.data.get("owner_id"))
-        if owner is not None:
-            st.session_state["frontend_owner_id"] = str(owner)
-        _store_active_session(result.data)
+        loaded = st.session_state.get("frontend_current_session")
+        if (not isinstance(loaded, dict)
+                or loaded.get("simulation_session_id") != result.data.get("simulation_session_id")
+                or loaded.get("account_ids") != result.data.get("account_ids")):
+            owner = parse_uuid(result.data.get("owner_id"))
+            st.session_state["frontend_owner_id"] = str(owner) if owner is not None else None
+            _store_active_session(result.data)
+        else:
+            st.session_state["frontend_current_session"] = result.data
+    elif result.status_code == 404:
+        _clear_loaded_scope()
+        st.session_state["terminal_active_scope_autoloaded"] = True
+        st.session_state["frontend_scope_message"] = (
+            "Chưa có phiên mô phỏng đang hoạt động. Ở Market Watch, bấm Đổi ngày mô phỏng → Mở phiên mới."
+        )
 
 
 def _store_active_session(current_session: dict[str, Any]) -> None:
@@ -636,7 +552,7 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     connection_text = "Đã kết nối" if connected else "Đang chờ dữ liệu" if waiting else "Mất kết nối"
     left_html = (
         "<div class='ts-topbar ts-topbar-split'><div class='ts-topbar-left'>"
-        "<div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>"
+        "<div class='ts-chip chip-outline' title='Tài khoản của phiên mô phỏng đang hoạt động (tự nạp)'>"
         f"{icon('user')}<span>Tài khoản: <b>{account_label}</b></span>{icon('chevron')}</div>"
         f"<div class='ts-chip {session_class}'>{icon('calendar')}<span>Phiên: {session_label}{session_status}</span></div>"
         f"<div class='ts-chip chip-soft' title='{connection_title}'>{icon('database')}<span>Dữ liệu: {escape(source_label)} · "
@@ -660,6 +576,9 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     if st.session_state.pop("_about_dialog_open", False):
         about_dialog()
     st.session_state["frontend_backend_down"] = not connected
+    scope_message = st.session_state.get("frontend_scope_message")
+    if connected and scope_message:
+        st.info(scope_message, icon=":material/event_repeat:")
     if waiting:
         st.info("**Đang chờ dữ liệu từ máy chủ…** Máy chủ vẫn hoạt động nhưng đang bận xử lý (tua thời gian, nạp "
                 "phiên hoặc máy chậm). Số liệu sẽ tự cập nhật sau vài giây; đặt lệnh và điều khiển đồng hồ tạm khóa "

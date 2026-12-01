@@ -51,7 +51,7 @@ Chạy lại `install.bat` bao nhiêu lần cũng được; dùng khi cập nh�
 Ghi chú:
 
 - Sau khi mở lại một phiên đang dở, hệ thống cần khoảng 20 giây đến vài phút để dựng lại trạng thái thị trường tới mốc cũ; trong lúc đó lệnh mới có thể báo "sổ lệnh chưa được cập nhật", thử lại sau ít giây.
-- Đổi ngày mô phỏng mở phiên mới 1 tỷ VND; phiên cũ được lưu trữ (lệnh chờ bị hủy, lịch sử giữ nguyên) và xem lại được ở thanh bên: **Thiết lập phiên mô phỏng → Xem lại phiên cũ**. Không cần gõ mã phiên hay mã tài khoản.
+- Đổi ngày mô phỏng mở phiên mới 1 tỷ VND; phiên cũ được lưu trữ (lệnh chờ bị hủy, lịch sử giữ nguyên) trong cơ sở dữ liệu. Giao diện tự nạp phiên và tài khoản đang hoạt động: chỉ cần **Đổi ngày mô phỏng**, không có bước chọn hay gõ mã phiên/tài khoản.
 - **Tự tắt khi đóng trình duyệt:** muốn giữ máy chủ chạy (ví dụ để demo nhiều lần), đặt `TRADING_SIMULATOR_AUTO_SHUTDOWN=0` trước khi chạy `start.bat`.
 
 ## Sử dụng trên giao diện
