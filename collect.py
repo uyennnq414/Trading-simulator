@@ -133,9 +133,9 @@ def main() -> int:
     P.acquire_lock(target, args.command)    # không đọc file đang được bộ thu thập khác ghi
     try:
         if args.command == "history":
-            if target != "SSI":
-                print("BLOCKED: bộ thu thập NEO đã tích hợp không có API lịch sử OHLCV/tổng hợp ngày. "
-                      "Tải bù lịch sử chỉ hỗ trợ DATA_PROVIDER=SSI.")
+            if target != "SSI" and not P.ssi_supplement_enabled():
+                print("BLOCKED: NEO không có API lịch sử OHLCV/tổng hợp ngày; nhóm này lấy từ SSI. "
+                      "Thêm SSI_API_KEY/SSI_API_SECRET (chỉ đọc dữ liệu) vào .env rồi chạy lại.")
                 return 2
             result = {} if args.offline else asyncio.run(P.ssi_history(args.date, end_of_day=False))
             # Nến ngày cho biểu đồ 1 tháng của mọi ngày mô phỏng (demo, SSI, NEO), không chỉ ngày SSI đã công bố.

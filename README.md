@@ -1,6 +1,6 @@
 # TRADING SIMULATOR
 
-TRADING SIMULATOR là hệ thống mô phỏng giao dịch chứng khoán dựa trên dữ liệu thị trường lịch sử, không hỗ trợ giao dịch realtime hoặc giao dịch bằng tiền thật. Dữ liệu demo là dữ liệu thị trường thực tế đã được thu thập trước từ SSI API (09, 12, 13, 17/11) và NEO WebSocket (10, 11/11), đóng gói sẵn trong 6 ngày: 09, 10, 11, 12, 13/11/2026 (5 phiên liên tiếp) và 17/11/2026. Phạm vi dữ liệu tập trung vào HOSE, phục vụ mô phỏng giao dịch VN30. HNX và UPCoM không nằm trong phạm vi thu thập hiện tại. Giảng viên và người dùng có thể sử dụng trực tiếp dữ liệu demo mà không cần tài khoản API hoặc chạy bộ thu thập dữ liệu. Nếu muốn sử dụng thêm ngày giao dịch ngoài bộ dữ liệu demo, người dùng phải chủ động chạy bộ thu thập dữ liệu tại backend bằng SSI hoặc NEO API. Chỉ được lựa chọn một trong hai API, không chạy song song. Sau khi thu thập, chuẩn hóa và kiểm tra chất lượng thành công, dữ liệu mới đủ điều kiện sẽ tự động được bổ sung vào kho Historical và sử dụng trực tiếp trên Trading Simulator mà không cần chỉnh sửa mã nguồn. Việc mở rộng dữ liệu là tùy chọn, không phải điều kiện bắt buộc để chạy bản demo.
+TRADING SIMULATOR là hệ thống mô phỏng giao dịch chứng khoán dựa trên dữ liệu thị trường lịch sử, không hỗ trợ giao dịch realtime hoặc giao dịch bằng tiền thật. Dữ liệu demo là dữ liệu thị trường thực tế đã được thu thập trước từ SSI API (09, 12, 13, 17/11) và NEO WebSocket (10, 11/11), đóng gói sẵn trong 6 ngày: 09, 10, 11, 12, 13/11/2026 (5 phiên liên tiếp) và 17/11/2026. Phạm vi dữ liệu tập trung vào HOSE, phục vụ mô phỏng giao dịch VN30. HNX và UPCoM không nằm trong phạm vi thu thập hiện tại. Giảng viên và người dùng có thể sử dụng trực tiếp dữ liệu demo mà không cần tài khoản API hoặc chạy bộ thu thập dữ liệu. Nếu muốn sử dụng thêm ngày giao dịch ngoài bộ dữ liệu demo, người dùng phải chủ động chạy bộ thu thập dữ liệu tại backend bằng SSI hoặc NEO API. Mỗi lần vận hành chọn một nhà cung cấp chính; một lệnh `collect.bat start` thu đủ 6 nhóm dữ liệu (Master Data, Quote, Trade, Index, OHLCV, Session). Ở chế độ NEO, hai nhóm NEO không có (Trade, OHLCV) được SSI tự bổ sung khi có khóa SSI. Sau khi thu thập, chuẩn hóa và kiểm tra chất lượng thành công, dữ liệu mới đủ điều kiện sẽ tự động được bổ sung vào kho Historical và sử dụng trực tiếp trên Trading Simulator mà không cần chỉnh sửa mã nguồn. Việc mở rộng dữ liệu là tùy chọn, không phải điều kiện bắt buộc để chạy bản demo.
 
 **Trạng thái:** đã kiểm thử trên Linux (chất lượng dữ liệu, độ chính xác tài chính, không dùng dữ liệu tương lai, khôi phục sau sự cố, đồng thời, hiệu năng, hồi quy 66/66) và có bộ kiểm thử tự động `tests/` (46 bài, chạy bằng `test.bat`). Chưa kiểm thử cài đặt trên máy Windows sạch.
 
@@ -132,8 +132,8 @@ Chi tiết cơ chế khớp, giả định thanh khoản và công thức Analyt
 | `DEFAULT_EXCHANGE` | `HOSE` | Sàn mặc định |
 | `SIMULATION_MODE` | `true` | Luôn là mô phỏng; không có giao dịch thật |
 | `SETTLEMENT_POLL_INTERVAL_SECONDS` | `60` | Chu kỳ kiểm tra nghĩa vụ T+2 đến hạn |
-| `DATA_PROVIDER` | `DISABLED` | Bộ thu thập tùy chọn: `DISABLED`, `SSI` hoặc `NEO` (một nhà cung cấp tại một thời điểm) |
-| `SSI_API_KEY`, `SSI_API_SECRET` | trống | Khóa SSI FastConnect **Data** (chỉ đọc dữ liệu thị trường), chỉ cần khi thu thập bằng SSI |
+| `DATA_PROVIDER` | `DISABLED` | Bộ thu thập tùy chọn: `DISABLED`, `SSI` hoặc `NEO` (một nhà cung cấp chính tại một thời điểm) |
+| `SSI_API_KEY`, `SSI_API_SECRET` | trống | Khóa SSI FastConnect **Data** (chỉ đọc dữ liệu thị trường). Cần cho chế độ SSI; ở chế độ NEO dùng để bổ sung Trade và OHLCV |
 | `SSI_BASE_URL`, `SSI_WS_URL`, `SSI_RPS` | xem file mẫu | Địa chỉ và giới hạn tốc độ gọi SSI |
 | `NEO_USERNAME`, `NEO_PASSWORD`, `NEO_MODE`, `NEO_RPS` | trống / `auto` / `4` | Chỉ cần khi `DATA_PROVIDER=NEO` |
 
@@ -224,15 +224,23 @@ Log không ghi thân yêu cầu, tham số truy vấn hay khóa API.
 
 Bộ thu thập chạy riêng ở backend, độc lập với ứng dụng. Bộ thu thập lỗi không ảnh hưởng tới demo. Chỉ gọi API dữ liệu thị trường của HOSE/VN30.
 
-**1. Chọn một nhà cung cấp** trong `.env`.
+**1. Chọn một nhà cung cấp chính** trong `.env`.
 
 ```ini
-DATA_PROVIDER=SSI          # DISABLED (mặc định) | SSI | NEO — không chạy song song
-SSI_API_KEY=...
+DATA_PROVIDER=SSI          # DISABLED (mặc định) | SSI | NEO
+SSI_API_KEY=...            # chế độ SSI; ở chế độ NEO dùng để bổ sung Trade + OHLCV
 SSI_API_SECRET=...
 NEO_USERNAME=...           # chỉ khi dùng NEO
 NEO_PASSWORD=...
 ```
+
+| Nhóm dữ liệu | `SSI` | `NEO` + khóa SSI | `NEO`, không khóa SSI |
+| --- | --- | --- | --- |
+| Master Data, Quote, Index, Session | SSI | NEO | NEO |
+| Trade | SSI | SSI (bổ sung) | không có |
+| OHLCV + tổng hợp ngày | SSI | SSI (bổ sung) | không có |
+
+Một lệnh `collect.bat start` lấy đủ cả 6 nhóm ở hai cột đầu; OHLCV được tự tải sau phiên, trước khi công bố. `collect.bat status` in dòng `data_groups` cho biết chế độ hiện tại lấy được những nhóm nào.
 
 **2. Chạy bộ thu thập.**
 
@@ -261,7 +269,8 @@ Hiện lịch đầy đủ cho năm 2026. Ngày ngoài phạm vi lịch là `NEE
 
 **Giới hạn chính:**
 
-- Ngày thu bằng NEO: bảng giá, chỉ số, trạng thái phiên từ NEO; dữ liệu khớp lệnh (Trade) chỉ có khi bộ thu thập ghi kèm luồng khớp lệnh SSI (cần khóa SSI). Nến ngày cho biểu đồ 1 tháng lấy từ `collect.bat history` (SSI).
+- NEO không cung cấp Trade và OHLCV; hai nhóm này luôn đến từ SSI. Chạy NEO không có khóa SSI thì ngày đó chỉ khớp theo bảng giá, không có ATO/ATC và thiếu nến biểu đồ 1 tháng.
+- Nếu SSI chậm ra số liệu cuối ngày quá số lần thử lại, ngày vẫn được công bố nhưng thiếu nến ngày đó: chạy `collect.bat history`.
 - Ngày thiếu rổ VN30 30 mã không được công bố.
 - Dữ liệu SSI/NEO thuộc nhà cung cấp; không phân phối lại.
 

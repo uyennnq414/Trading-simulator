@@ -64,6 +64,20 @@ def _load_env() -> None:
         pass
 
 
+def ssi_supplement_enabled() -> bool:
+    """Có khóa SSI (chỉ đọc dữ liệu) trong .env: dùng SSI bổ sung Trade và OHLCV cho chế độ NEO.
+
+    NEO là nhà cung cấp chính (Master, Quote, Index, Session) nhưng không có từng lệnh khớp (Trade) và nến ngày
+    (OHLCV); SSI chỉ lấp hai nhóm đó. Tắt bằng SSI_STREAM=off (luồng Trade) hoặc để trống khóa SSI.
+    """
+    from trading_simulator.data.collector.ket_noi.ssi.config import load_ssi_settings
+
+    try:
+        return bool(load_ssi_settings().co_khoa)
+    except Exception:  # noqa: BLE001 - cấu hình SSI lỗi: chạy NEO thuần, không chặn thu thập
+        return False
+
+
 def provider() -> str:
     _load_env()
     value = os.getenv("DATA_PROVIDER", "DISABLED").strip().upper() or "DISABLED"
@@ -321,7 +335,7 @@ def publish(name: str, day: date) -> dict:
                         "chưa đối chiếu độc lập giữa SSI và NEO.",
                   vn30_evidence=f"{'/'.join(info.get('vn30_sources', []))} trong file ngày, trading_date={day}")
     supplement = None
-    if name == "SSI":
+    if name == "SSI" or ssi_supplement_enabled():
         supplement = build_ssi_supplement(day, info.get("vn30", []))
     result["supplement"] = supplement
     _write_manifest(destination_dir, day, result)
@@ -610,8 +624,11 @@ class Runner:
             from trading_simulator.data.collector.ket_noi.neo.config import load_settings
             from trading_simulator.data.collector.thu_thap.collector import Collector, RunOptions
             settings = dataclasses.replace(load_settings(), data_dir=work_dir(self.name), log_dir=ROOT / "logs" / "collector")
-            # ssi=False: chế độ NEO không mở luồng khớp lệnh SSI song song (một nhà cung cấp).
-            return Collector(settings, RunOptions(run_now=self.run_now, ssi=False, report_dir=report_dir))
+            # NEO là nhà cung cấp chính; có khóa SSI thì mở thêm luồng khớp lệnh SSI để có nhóm Trade (NEO không có).
+            supplement = ssi_supplement_enabled()
+            log.info("Chế độ NEO: Master/Quote/Index/Session từ NEO; Trade %s.",
+                     "từ luồng khớp lệnh SSI (bổ sung)" if supplement else "KHÔNG CÓ (chưa có khóa SSI trong .env)")
+            return Collector(settings, RunOptions(run_now=self.run_now, ssi=supplement, report_dir=report_dir))
         from trading_simulator.data.collector.ket_noi.ssi.config import load_ssi_settings
         from trading_simulator.data.collector.thu_thap.thu_ssi import ThuSSI
         if not load_ssi_settings().co_khoa:
@@ -658,7 +675,7 @@ class Runner:
         name = f"{day.isoformat()}.sqlite"
         if self.stopping or not (work_dir(self.name) / name).is_file() or name in published_names():
             return
-        if self.name == "SSI":
+        if self.name == "SSI" or ssi_supplement_enabled():   # OHLCV/tổng hợp cuối ngày luôn lấy từ SSI
             try:
                 result = await ssi_history(day, end_of_day=True, should_stop=self.should_stop)
                 log.info("Cuối ngày SSI: %s", result)
@@ -712,5 +729,11 @@ def status() -> dict:
         days = sorted(x.stem for x in directory.glob("????-??-??.sqlite")) if directory.is_dir() else []
         pending[p] = [d for d in days if d not in published[p]]
     demo = sorted(x.stem for x in PUBLISHED_ROOT.glob("????-??-??.sqlite")) if PUBLISHED_ROOT.is_dir() else []
-    return {"DATA_PROVIDER": name, "running": info, "demo_days": demo, "published": published,
-            "collected_not_published": pending}
+    ssi_key = ssi_supplement_enabled()
+    groups = {
+        "SSI": "Master, Quote, Trade, Index, Session, OHLCV: SSI" if ssi_key else "BLOCKED: thiếu SSI_API_KEY/SECRET",
+        "NEO": ("Master, Quote, Index, Session: NEO; Trade, OHLCV: SSI (bổ sung)" if ssi_key
+                else "Master, Quote, Index, Session: NEO; THIẾU Trade, OHLCV (thêm khóa SSI vào .env để đủ 6 nhóm)"),
+    }.get(name, "DISABLED")
+    return {"DATA_PROVIDER": name, "data_groups": groups, "running": info, "demo_days": demo,
+            "published": published, "collected_not_published": pending}

@@ -24,7 +24,7 @@ Luồng dữ liệu:
 ```text
 SSI hoặc NEO (chỉ API dữ liệu thị trường)
   -> data/collector/<PROVIDER>/YYYY-MM-DD.sqlite        đang ghi, Trading Simulator KHÔNG đọc
-  -> cuối ngày (SSI): ssi_lich_su.sqlite (OHLCV, tổng hợp, trần/sàn) có thử lại
+  -> cuối ngày (SSI, hoặc NEO có khóa SSI): ssi_lich_su.sqlite (OHLCV, tổng hợp, trần/sàn) có thử lại
   -> kiểm tra chất lượng + tương thích
   -> data/market_data/<PROVIDER>/YYYY-MM-DD.sqlite      đã công bố, chỉ đọc, không ghi đè
      data/market_data/SSI/YYYY-MM-DD_supplement_ssi.sqlite, YYYY-MM-DD.manifest.json
@@ -43,7 +43,7 @@ Dữ liệu thu được không bao giờ đi thẳng vào Matching Engine. Matc
   - trạng thái phiên.
 - **VN30:** sổ lệnh ba bước giá và giao dịch khớp.
   - SSI có Trade theo từng lệnh khớp.
-  - NEO chỉ có Quote, nên ngày NEO khớp theo bảng giá.
+  - NEO không có Trade: chế độ NEO lấy Trade từ luồng khớp lệnh SSI nếu `.env` có khóa SSI (xem bảng dưới).
 - **Chỉ số:** VNINDEX và VN30.
 - **Danh mục VN30 trong ngày:**
   - Lấy từ API đúng ngày: SSI `/api/v3/data/securitiesByBoard?index=VN30`, NEO `/stock/stockDetailByIndex?indexCode=VN30`.
@@ -64,9 +64,21 @@ NEO_USERNAME=...           # chỉ khi DATA_PROVIDER=NEO
 NEO_PASSWORD=...
 ```
 
-- **Một nhà cung cấp tại một thời điểm.** Chỉ nhà cung cấp đã chọn được xác thực và kết nối.
-  - Chế độ NEO chạy với `RunOptions(ssi=False)`, không mở luồng SSI song song.
-  - Không có tự chuyển nguồn khi lỗi.
+- **Một nhà cung cấp chính tại một thời điểm.** `collect.bat start` (một lệnh) thu đủ 6 nhóm dữ liệu:
+
+  | Nhóm | `DATA_PROVIDER=SSI` | `DATA_PROVIDER=NEO` + có khóa SSI | `DATA_PROVIDER=NEO`, không khóa SSI |
+  | --- | --- | --- | --- |
+  | Master Data (mã, tham chiếu, trần, sàn) | SSI | NEO | NEO |
+  | Quote (sổ lệnh 3 bước giá) | SSI | NEO | NEO |
+  | Trade (từng lệnh khớp) | SSI | SSI (luồng `trade.HOSE@*`, bổ sung) | **Không có** |
+  | Index (VNINDEX, VN30) | SSI | NEO | NEO |
+  | Session (trạng thái phiên) | SSI | NEO | NEO |
+  | OHLCV + tổng hợp ngày | SSI, tự lấy sau phiên | SSI, tự lấy sau phiên (bổ sung) | **Không có** |
+
+  - SSI ở chế độ NEO chỉ lấp hai nhóm NEO không có; Master/Quote/Index/Session vẫn từ NEO. Tắt luồng Trade bổ sung bằng `SSI_STREAM=off`.
+  - Đây là cách đã dùng để thu ngày demo 10 và 11/11/2026.
+  - `collect.bat status` in dòng `data_groups` cho biết chế độ hiện tại lấy được những nhóm nào.
+  - Không có tự chuyển nguồn chính khi lỗi.
 - **Khóa dùng chung** `data/collector/.collector.dang_chay` (nhịp tim 20 giây, coi như hết hạn sau 120 giây) chặn hai bộ thu thập chạy cùng lúc, kể cả khác nhà cung cấp.
 - **Đổi nhà cung cấp:**
   1. `collect.bat stop` (dừng, ghi nốt dữ liệu, đóng kết nối, nhả khóa).
@@ -106,7 +118,7 @@ Mở `start` sau 15:05 thì nó chỉ hoàn tất cuối ngày và công bố ch
 Một ngày chỉ được công bố khi đạt **tất cả** các điều kiện sau:
 
 1. Phiên đã kết thúc (sau 15:05) và đang giữ khóa, tức là không đọc file đang được ghi.
-2. Ngày chưa có trong kho Historical (demo hoặc nhà cung cấp khác). Không bao giờ ghi đè, và không trộn thanh khoản SSI với NEO trong một ngày.
+2. Ngày chưa có trong kho Historical (demo hoặc nhà cung cấp khác). Không bao giờ ghi đè, và không ghép hai file ngày của hai nhà cung cấp.
 3. Báo cáo chất lượng `quality.py` của OrderTempo đạt:
    - có dữ liệu VN30 tốc độ cao;
    - độ phủ phiên liên tục ≥ 95%;
@@ -152,8 +164,8 @@ Không cần sửa mã, chạy migration hay thao tác tay:
 
 - **Lịch chỉ đầy đủ cho năm 2026.** `ngay_nghi.json` chưa có ngày nghỉ năm 2025 và mới có 01/01/2027. Vì vậy 05/05–31/12/2025 và từ 01/01/2027 là `NEEDS_CALENDAR`: ngày trong khoảng này chỉ để xem, và nghĩa vụ T+2 vượt sang 2027 chờ bổ sung lịch. Bổ sung theo [lich_va_quy_tac.md](lich_va_quy_tac.md), không cần sửa mã.
 - **NEO:**
-  - Bộ thu thập NEO không có luồng khớp lệnh (Trade), nên khớp chỉ theo bảng giá.
-  - NEO không có API lịch sử OHLCV/tổng hợp ngày trong mã đã tích hợp. `collect.bat history` cần `DATA_PROVIDER=SSI` và khóa SSI. Khi chạy với SSI, lệnh này vẫn ghi file bổ sung cho các ngày NEO đã công bố.
+  - NEO không có luồng khớp lệnh (Trade) và API lịch sử OHLCV/tổng hợp ngày. Hai nhóm này lấy từ SSI khi `.env` có khóa SSI. Không có khóa SSI thì ngày NEO chỉ khớp theo bảng giá, không có ATO/ATC và thiếu nến biểu đồ 1 tháng.
+  - `collect.bat history` chạy được với `DATA_PROVIDER=SSI` hoặc `NEO` có khóa SSI; lệnh này ghi file bổ sung cho mọi ngày mô phỏng, kể cả ngày NEO.
   - Chưa đối chiếu độc lập đơn vị giữa SSI và NEO. Bộ thu thập chuẩn hóa về VND/cổ phiếu theo `normalize.py` (tài liệu NEO: giá VNĐ số nguyên). Manifest ghi rõ điều này.
 - **Trần/sàn tạm của SSI.** Khi SSI chưa công bố masterdata lúc 08:55, bộ thu thập SSI tạm tính trần/sàn ±7% từ giá đóng cửa phiên trước (giữ nguyên hành vi OrderTempo) và hỏi lại masterdata mỗi 2 phút cho tới khi có số chính thức.
 - **Chỉ số tạm của SSI.** Điểm chỉ số dùng giá trị sàn tính khi máy chủ gửi. Khi máy chủ không gửi, điểm được ước tính (nguồn `ssi_uoc`) và chỉ dùng để hiển thị.
