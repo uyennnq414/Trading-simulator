@@ -75,6 +75,25 @@ def _api_timeout() -> float:
         return 8.0
 
 
+_api_log = logging.getLogger("trading_simulator.frontend.api")
+_last_api_failure: dict[tuple[str, str, str], float] = {}
+
+
+def _log_api_failure(method: str, path: str, kind: str, detail: str) -> None:
+    """Ghi lỗi gọi API vào log của Streamlit (.local/frontend-console-error.log khi chạy bằng start.bat).
+
+    Không ghi tham số truy vấn hay thân yêu cầu. Cùng một lỗi trên cùng đường dẫn chỉ ghi lại sau 30 giây để log
+    không phình khi máy chủ tắt (giao diện tự làm mới mỗi vài giây).
+    """
+    import time as _time
+
+    key, now = (method, re.sub(r"[0-9a-f-]{36}", "{id}", path), kind), _time.monotonic()
+    if now - _last_api_failure.get(key, -1e9) < 30:
+        return
+    _last_api_failure[key] = now
+    _api_log.warning("API %s %s thất bại: %s · %s", method, path, kind, str(detail)[:200])
+
+
 class BackendClient:
     """Small connection-reusing HTTP client for existing FastAPI routes only."""
 
@@ -156,10 +175,13 @@ class BackendClient:
                 timeout=httpx.Timeout(timeout, connect=3.0) if timeout else httpx.USE_CLIENT_DEFAULT,
             )
         except httpx.TimeoutException:
+            _log_api_failure(method, path, "TIMEOUT", f"quá {_api_timeout():g}s")
             return ApiResponse(False, None, message="Backend không phản hồi trong thời hạn chờ.")
-        except httpx.ConnectError:
+        except httpx.ConnectError as exc:
+            _log_api_failure(method, path, "CONNECT_ERROR", f"{self.base_url}: {type(exc).__name__}")
             return ApiResponse(False, None, message="Không kết nối được FastAPI backend.")
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            _log_api_failure(method, path, "REQUEST_ERROR", type(exc).__name__)
             return ApiResponse(False, None, message="Không thể gửi yêu cầu tới FastAPI backend.")
 
         try:
@@ -181,6 +203,8 @@ class BackendClient:
                     message = f"{status} · {reason}" if isinstance(status, str) else reason
         if message is None:
             message = f"Backend trả HTTP {response.status_code}."
+        if response.status_code not in (404, 409):  # 404/409 là trạng thái nghiệp vụ thường gặp, không phải lỗi
+            _log_api_failure(method, path, f"HTTP {response.status_code}", message)
         return ApiResponse(False, response.status_code, payload, message)
 
 

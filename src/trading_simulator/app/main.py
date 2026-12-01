@@ -6,7 +6,11 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -15,7 +19,7 @@ from trading_simulator.api.routes.market_routes import router as market_router, 
 from trading_simulator.api.routes.portfolio_routes import router as portfolio_router
 from trading_simulator.api.routes.simulation_routes import router as simulation_router
 from trading_simulator.api.routes.trading_routes import router as trading_router
-from trading_simulator.app.pages.settings import router as settings_router
+from trading_simulator.api.routes.settings_routes import router as settings_router
 from trading_simulator.config.logging_config import configure_logging
 from trading_simulator.config.settings import ConfigError, get_settings
 from trading_simulator.data.database.connection import (
@@ -316,6 +320,42 @@ app.include_router(portfolio_router)
 app.include_router(analytics_router)
 app.include_router(simulation_router)
 app.include_router(trading_router)
+
+
+# ---------------------------------------------------------------- error logging
+# Mọi phản hồi lỗi đều được ghi vào LOG_FILE (mặc định logs/trading_simulator.log) kèm mã HTTP, phương thức, đường
+# dẫn và mã lý do nghiệp vụ, đủ để truy nguyên. Không ghi thân yêu cầu, tham số truy vấn hay giá trị nhập (có thể
+# chứa khóa API ở trang cấu hình SSI).
+_api_log = logging.getLogger("trading_simulator.api")
+
+
+def _reason(detail: object) -> str:
+    if isinstance(detail, dict):
+        return str(detail.get("reason") or detail.get("status") or detail.get("message") or "")[:200]
+    return str(detail or "")[:200]
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _log_http_error(request: Request, exc: StarletteHTTPException):
+    level = logging.ERROR if exc.status_code >= 500 else logging.INFO
+    _api_log.log(level, "HTTP %s %s %s reason=%s", exc.status_code, request.method, request.url.path, _reason(exc.detail))
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def _log_validation_error(request: Request, exc: RequestValidationError):
+    fields = ", ".join(".".join(str(part) for part in error.get("loc", ())) + f":{error.get('type')}"
+                       for error in exc.errors()[:5])
+    _api_log.info("HTTP 422 %s %s invalid=%s", request.method, request.url.path, fields)
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(Exception)
+async def _log_unhandled_error(request: Request, exc: Exception):
+    _api_log.exception("HTTP 500 %s %s unhandled %s", request.method, request.url.path, type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": {
+        "reason": "INTERNAL_ERROR", "message": "Lỗi máy chủ; xem logs/trading_simulator.log để biết nguyên nhân.",
+    }})
 
 
 @app.get("/health", tags=["system"])

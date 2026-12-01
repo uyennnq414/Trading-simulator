@@ -50,7 +50,6 @@ Thumbs.db
 *.tmp
 *.swp
 
-tests/
 /token/
 /.access_token
 /.refresh_token

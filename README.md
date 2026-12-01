@@ -2,7 +2,7 @@
 
 TRADING SIMULATOR là hệ thống mô phỏng giao dịch chứng khoán dựa trên dữ liệu thị trường lịch sử, không hỗ trợ giao dịch realtime hoặc giao dịch bằng tiền thật. Dữ liệu demo là dữ liệu thị trường thực tế đã được thu thập trước từ SSI API (09, 12, 13, 17/11) và NEO WebSocket (10, 11/11), đóng gói sẵn trong 6 ngày: 09, 10, 11, 12, 13/11/2026 (5 phiên liên tiếp) và 17/11/2026. Phạm vi dữ liệu tập trung vào HOSE, phục vụ mô phỏng giao dịch VN30. HNX và UPCoM không nằm trong phạm vi thu thập hiện tại. Giảng viên và người dùng có thể sử dụng trực tiếp dữ liệu demo mà không cần tài khoản API hoặc chạy bộ thu thập dữ liệu. Nếu muốn sử dụng thêm ngày giao dịch ngoài bộ dữ liệu demo, người dùng phải chủ động chạy bộ thu thập dữ liệu tại backend bằng SSI hoặc NEO API. Chỉ được lựa chọn một trong hai API, không chạy song song. Sau khi thu thập, chuẩn hóa và kiểm tra chất lượng thành công, dữ liệu mới đủ điều kiện sẽ tự động được bổ sung vào kho Historical và sử dụng trực tiếp trên Trading Simulator mà không cần chỉnh sửa mã nguồn. Việc mở rộng dữ liệu là tùy chọn, không phải điều kiện bắt buộc để chạy bản demo.
 
-**Trạng thái:** đã kiểm thử trên Linux (chất lượng dữ liệu, độ chính xác tài chính, không dùng dữ liệu tương lai, khôi phục sau sự cố, đồng thời, hiệu năng, hồi quy 66/66). Chưa kiểm thử cài đặt trên máy Windows sạch.
+**Trạng thái:** đã kiểm thử trên Linux (chất lượng dữ liệu, độ chính xác tài chính, không dùng dữ liệu tương lai, khôi phục sau sự cố, đồng thời, hiệu năng, hồi quy 66/66) và có bộ kiểm thử tự động `tests/` (46 bài, chạy bằng `test.bat`). Chưa kiểm thử cài đặt trên máy Windows sạch.
 
 Tài liệu chi tiết:
 
@@ -116,6 +116,94 @@ Cả ba trang có chuông thông báo và toast. Thanh bên có mô tả mục t
 
 Chi tiết cơ chế khớp, giả định thanh khoản và công thức Analytics: [docs/nghiep_vu_khop_lenh.md](docs/nghiep_vu_khop_lenh.md).
 
+## Cấu hình (`.env`)
+
+`install.bat` tự tạo `.env` từ [.env.example](.env.example). Bản demo **không cần sửa gì**. File `.env` không được đưa lên Git; không ghi khóa API vào mã nguồn hay log.
+
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `MARKET_DATA_SOURCE` | `SQLITE_HISTORICAL` | Nguồn dữ liệu giao dịch. Chỉ hỗ trợ Historical Replay (`start.py` luôn đặt giá trị này) |
+| `TRADING_SIMULATOR_API_URL` | `http://127.0.0.1:8000` | Địa chỉ FastAPI mà giao diện Streamlit gọi tới |
+| `TRADING_SIMULATOR_API_TIMEOUT` | `8` | Thời hạn chờ mỗi yêu cầu của giao diện (giây); tăng nếu máy chậm |
+| `APP_HOST`, `APP_PORT` | `127.0.0.1`, `8000` | Địa chỉ FastAPI (chỉ nghe trên máy cục bộ) |
+| `APP_ENV`, `APP_DEBUG` | `development`, `true` | Chế độ chạy |
+| `LOG_LEVEL`, `LOG_FILE` | `INFO`, `logs/trading_simulator.log` | Mức và nơi ghi nhật ký backend (xoay vòng 10 MB × 5 file) |
+| `INITIAL_CASH` | `1000000000` | Vốn ảo của mỗi phiên mô phỏng (VND) |
+| `DEFAULT_EXCHANGE` | `HOSE` | Sàn mặc định |
+| `SIMULATION_MODE` | `true` | Luôn là mô phỏng; không có giao dịch thật |
+| `SETTLEMENT_POLL_INTERVAL_SECONDS` | `60` | Chu kỳ kiểm tra nghĩa vụ T+2 đến hạn |
+| `DATA_PROVIDER` | `DISABLED` | Bộ thu thập tùy chọn: `DISABLED`, `SSI` hoặc `NEO` (một nhà cung cấp tại một thời điểm) |
+| `SSI_API_KEY`, `SSI_API_SECRET` | trống | Khóa SSI FastConnect **Data** (chỉ đọc dữ liệu thị trường), chỉ cần khi thu thập bằng SSI |
+| `SSI_BASE_URL`, `SSI_WS_URL`, `SSI_RPS` | xem file mẫu | Địa chỉ và giới hạn tốc độ gọi SSI |
+| `NEO_USERNAME`, `NEO_PASSWORD`, `NEO_MODE`, `NEO_RPS` | trống / `auto` / `4` | Chỉ cần khi `DATA_PROVIDER=NEO` |
+
+Hệ thống chỉ gọi API dữ liệu thị trường; không có mã nào gọi API đặt lệnh thật.
+
+## Cấu trúc dữ liệu
+
+**1. Dữ liệu thị trường lịch sử (chỉ đọc):** mỗi ngày một file SQLite `data/market_data/YYYY-MM-DD.sqlite`, do `install.bat` giải nén từ `data_sample/historical_demo/*.sqlite.gz`. Ngày thu thêm được công bố vào `data/market_data/SSI/` hoặc `data/market_data/NEO/`. Giá tính bằng VND nguyên, thời gian lưu kèm múi giờ (`ts`) và mili giây UTC (`ts_ms`).
+
+| Bảng | Nội dung | Cột chính |
+| --- | --- | --- |
+| `meta` | Thông tin file | `schema_version`, `trading_date` |
+| `quote` | Bảng giá 3 bước giá mua/bán theo thời gian | `ts_ms`, `symbol`, `session`, `bid_price1..3`, `bid_vol1..3`, `ask_price1..3`, `ask_vol1..3`, `last_price`, `total_vol` |
+| `trade` | Từng lệnh khớp trên sàn | `ts_ms`, `symbol`, `t` (giờ sàn), `price`, `qty`, `total_vol`, `side` |
+| `static` | Thông tin mã trong ngày | `symbol`, `ref_price`, `ceiling_price`, `floor_price`, `trading_status`, `stock_status` |
+| `idx` | Chỉ số VNINDEX, VN30 | `index_code`, `value`, `change`, `pct_change`, `total_vol`, `total_val` |
+| `session` | Trạng thái phiên của sàn | `market_code`, `status`, `session_time` |
+
+File `*_supplement*.sqlite` bổ sung danh sách VN30 và dữ liệu ngày cho biểu đồ 1 tháng (`ohlcv`: giá mở/cao/thấp/đóng, khối lượng; `securities_summary`: tham chiếu, trần, sàn, khối lượng và giá trị khớp).
+
+**2. Database nghiệp vụ:** `data/trading_simulator.db` (SQLite, tạo và nâng cấp bằng Alembic, migration trong `src/trading_simulator/data/database/migrations/`). Không đưa lên Git. Các nhóm bảng chính:
+
+| Nhóm | Bảng |
+| --- | --- |
+| Phiên và tài khoản | `simulation_owners`, `simulation_sessions`, `simulation_accounts` |
+| Lệnh và khớp | `orders`, `order_events`, `order_reservations`, `executions`, `liquidity_reservations`, `liquidity_consumptions` |
+| Tiền và chứng khoán | `cash_balances`, `cash_ledger_entries`, `portfolio_positions`, `securities_ledger_entries`, `ledger_journals`, `ledger_postings` |
+| Thanh toán T+2 | `settlement_obligations`, `settlement_audits` |
+| Định giá và phân tích | `portfolio_snapshots`, `market_close_prices`, `position_episodes`, `execution_accounting` |
+| Cấu hình quy tắc | `exchange_rule_configs`, `system_configs`, `module_configs`, `config_version_history` |
+| Giao diện | `notification_states`, `order_view_states`, `audit_logs` |
+
+**3. Cấu hình quy tắc (đọc khi chạy):** `src/trading_simulator/data/collector/config/luat_hose.json` (bước giá, lô, biên độ, giờ phiên, loại lệnh) và `ngay_nghi.json` (lịch nghỉ, dùng tính T+2).
+
+## Kiểm thử tự động
+
+Bấm đúp `test.bat` (hoặc `.venv\Scripts\python -m pytest`). `install.bat` đã cài sẵn pytest. Bộ kiểm thử chạy dưới 5 giây và không đụng tới dữ liệu đang dùng (ngày demo được giải nén vào thư mục tạm).
+
+| File | Nội dung kiểm thử |
+| --- | --- |
+| `tests/test_finance_calculations.py` | Giá vốn bình quân, giá vốn còn lại, giá trị thị trường, NAV, lãi/lỗ đã thực hiện sau phí/thuế |
+| `tests/test_exchange_rules.py` | Bước giá theo vùng giá, lô 100, biên độ ±7% và làm tròn trần/sàn, cửa sổ phiên, giá MTL chuyển thành LO |
+| `tests/test_settlement_and_analytics.py` | Ngày thanh toán T+2 bỏ qua ngày nghỉ, chiều nghĩa vụ chứng khoán, lợi suất, lợi suất lũy kế, sụt giảm tối đa |
+| `tests/test_auction_and_queue.py` | Khớp ATO/ATC: thứ tự ưu tiên giá rồi thời gian, trần 20% khối lượng phiên, lô 100; hàng đợi khớp liên tục |
+| `tests/test_historical_replay.py` | Tái hiện trên dữ liệu thật 13/11/2026: nhận diện 30 lệnh khớp ATO và 30 ATC, bảng giá không dùng dữ liệu sau đồng hồ, chạy lại cho cùng kết quả |
+
+## Nhật ký và chẩn đoán lỗi
+
+| Nơi ghi | Nội dung |
+| --- | --- |
+| `logs/trading_simulator.log` | Backend: mọi phản hồi lỗi kèm mã HTTP, phương thức, đường dẫn và mã lý do (ví dụ `HTTP 409 POST /trading/orders reason=...`); lỗi không lường trước kèm traceback; file dữ liệu hỏng bị bỏ qua; lỗi phát lại, thanh toán, khôi phục |
+| `.local/backend-console*.log` | Cửa sổ FastAPI (uvicorn), gồm lỗi khi khởi động |
+| `.local/frontend-console-error.log` | Giao diện: mỗi lần gọi API thất bại (`CONNECT_ERROR`, `TIMEOUT`, `HTTP 4xx/5xx`) kèm đường dẫn; lỗi hiển thị trang kèm traceback |
+| Giao diện | Thanh trên cùng báo **Mất kết nối** hoặc **Đang chờ dữ liệu**; lỗi nghiệp vụ được dịch sang tiếng Việt kèm mã kỹ thuật |
+
+Log không ghi thân yêu cầu, tham số truy vấn hay khóa API.
+
+## Giới hạn đã biết
+
+- **Chỉ mô phỏng trên dữ liệu lịch sử.** Không giao dịch realtime, không tiền thật, không gửi lệnh tới sàn.
+- **Thị trường không phản ứng với lệnh của người dùng.** Lệnh mô phỏng khớp dựa trên bảng giá và giao dịch đã ghi lại. Hàng đợi phía trước là ước tính từ khối lượng hiển thị. Phiên ATO/ATC chỉ được khớp tối đa 20% khối lượng khớp định kỳ thực tế.
+- **Phạm vi:** 30 mã VN30 trên HOSE và hai chỉ số VNINDEX, VN30. HNX, UPCoM, chứng quyền, phái sinh chưa có dữ liệu.
+- **Tài khoản:** chỉ tài khoản cơ sở. Không ký quỹ (margin), không bán khống, không lô lẻ. Phí và thuế bằng 0 (hàm lãi/lỗ đã hỗ trợ phí/thuế nhưng chính sách demo đặt bằng 0).
+- **Dữ liệu demo:** 6 ngày (09–13/11 và 17/11/2026). Ngày 10/11 không có ATC vì luồng khớp lệnh dừng lúc 14:29:21. Ngày 10 và 12/11 ghi rất dày nên tua và phát nhanh chậm hơn.
+- **Sổ lệnh phải "tươi":** nếu bảng giá của mã không cập nhật trong 5 giây, nút đặt lệnh tạm khóa kèm lý do.
+- **Lịch giao dịch** chỉ có đầy đủ cho năm 2026. Ngày ngoài lịch chỉ xem, không đặt lệnh.
+- **Biểu đồ 1 tháng** dùng giá ngày từ SSI đã điều chỉnh quyền và được quy đổi về giá thực bằng hệ số ước tính từ giá tham chiếu. Có thể lệch vài bước giá quanh ngày giao dịch không hưởng quyền.
+- **Ứng dụng một người dùng, chạy trên máy cục bộ:** không có đăng nhập. Mỗi lúc chỉ có một phiên mô phỏng đang hoạt động; đổi ngày sẽ mở phiên mới. Phiên cũ vẫn lưu trong database nhưng không xem lại trên giao diện.
+- **Nền tảng:** đã kiểm thử trên Linux; chưa kiểm thử cài đặt trên máy Windows sạch.
+
 ## Xử lý sự cố
 
 | Hiện tượng | Cách xử lý |
@@ -128,7 +216,7 @@ Chi tiết cơ chế khớp, giả định thanh khoản và công thức Analyt
 | Nút đặt lệnh bị khóa | Đọc lý do hiển thị cạnh nút (đồng hồ chưa phát, ngoài phiên, mã ngoài VN30, đang tua, sổ lệnh chưa cập nhật...) |
 | Không thấy ngày nào / thiếu biểu đồ 1 tháng | Chạy lại `install.bat` |
 | Không thấy file `.env` | Windows ẩn file bắt đầu bằng dấu chấm: bật View → Show → Hidden items (bản demo không cần sửa `.env`) |
-| Cần gửi lỗi cho người hỗ trợ | Gửi các file trong `.local/` và `logs/` (không chứa khóa API) |
+| Cần gửi lỗi cho người hỗ trợ | Gửi các file trong `.local/` và `logs/` (không chứa khóa API); xem mục **Nhật ký và chẩn đoán lỗi** |
 
 ---
 
@@ -182,15 +270,19 @@ Chi tiết: [docs/thu_thap_du_lieu.md](docs/thu_thap_du_lieu.md) và [docs/lich_
 ## Cây thư mục
 
 ```text
-install.bat / start.bat / stop.bat / collect.bat
+install.bat / start.bat / stop.bat / collect.bat / test.bat
 setup.py / start.py / stop.py / collect.py
+.env.example    mẫu cấu hình (không chứa khóa thật)
 src/trading_simulator/
-  api/          FastAPI
-  app/          Streamlit, ba trang
-  core/         quy tắc, OMS, khớp lệnh, sức mua
-  data/         Historical Replay, bộ thu thập (collector/), SQLite, migrations
-  finance/      Ledger, lịch
-  services/     runtime, settlement, analytics
+  data/         LỚP DỮ LIỆU: Historical Replay (ingestion/), bộ thu thập SSI/NEO (collector/), SQLite, migrations
+  api/ssi/      kết nối SSI (chỉ API dữ liệu thị trường)
+  core/         LỚP NGHIỆP VỤ: quy tắc sàn, OMS, khớp lệnh, sức mua, T+2
+  finance/      LỚP TÀI CHÍNH: giá vốn, NAV, lãi/lỗ, Ledger, lịch thanh toán
+  analytics/    chỉ số hiệu quả, sụt giảm, Execution Analytics
+  services/     điều phối runtime, thanh toán, ghi sổ
+  api/routes/   FastAPI (giao diện chỉ gọi qua HTTP)
+  app/          LỚP GIAO DIỆN: Streamlit, ba trang (pages/); app/main.py khởi động FastAPI
+tests/          kiểm thử tự động (pytest)
 data_sample/    6 ngày demo (.gz), seed quy tắc
 docs/           tài liệu chi tiết
 ```
