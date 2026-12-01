@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import gzip
 import os
 import shutil
@@ -221,6 +222,32 @@ def install_dependencies(python: Path) -> None:
     (site_packages / "trading_simulator_src.pth").write_text(source + "\n", encoding="ascii")
 
 
+def upgrade_database(python: Path, database: Path) -> None:
+    """Existing database at an older revision: back it up, then migrate to Alembic head (no manual step)."""
+    import sqlite3
+    with sqlite3.connect(database) as connection:
+        try:
+            current = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+        except sqlite3.Error:
+            current = None
+    head = subprocess.run(
+        [str(python), "-c", "from alembic.config import Config; from alembic.script import ScriptDirectory; "
+                            "print(ScriptDirectory.from_config(Config('alembic.ini')).get_current_head())"],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    if current is not None and current[0] == head:
+        print("Database đã ở phiên bản mới nhất; giữ nguyên dữ liệu.")
+        return
+    backup_dir = ROOT / "data" / "backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup = backup_dir / f"trading_simulator-{datetime.now():%Y%m%d-%H%M%S}.db"
+    with sqlite3.connect(database) as source, sqlite3.connect(backup) as target:
+        source.backup(target)
+    print(f"Database bản cũ ({current[0] if current else 'chưa rõ'}): đã sao lưu vào {backup.relative_to(ROOT)}, đang nâng cấp...")
+    run([str(python), "-m", "alembic", "upgrade", "head"])
+    print("Đã nâng cấp database lên phiên bản mới nhất.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initialize-database", action="store_true", help="Chỉ tạo DB mới và chạy Alembic khi DB chưa tồn tại.")
@@ -240,7 +267,7 @@ def main() -> int:
         run([str(python), "-m", "alembic", "upgrade", "head"])
         print("Đã khởi tạo database SQLite mới ở Alembic head.")
     elif database.exists():
-        print("Giữ nguyên database SQLite và revision hiện có; không chạy migration.")
+        upgrade_database(python, database)
     else:
         print("Database chưa được tạo. Với clone mới, chạy setup.py --initialize-database.")
 
@@ -269,10 +296,7 @@ def main() -> int:
     else:
         print("Bỏ qua seed vì chưa có database.")
 
-    if historical_demo:
-        print('Mở demo: python start.py --source SQLITE_HISTORICAL --historical-at "2026-11-13T09:00:00+07:00" --confirm-switch')
-    else:
-        print("Setup hoàn tất. Chạy python start.py để mở API và Streamlit.")
+    print("Cài đặt hoàn tất. Mở ứng dụng: start.bat (Windows) hoặc python start.py; trình duyệt tự mở http://127.0.0.1:8501.")
     return 0
 
 

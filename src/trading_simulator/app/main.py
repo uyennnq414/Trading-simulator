@@ -27,7 +27,7 @@ from trading_simulator.services.shared_runtime import SharedRuntime
 from trading_simulator.data.ingestion.data_scheduler import DataScheduler
 from trading_simulator.data.ingestion.business_config_seed import register_historical_day
 from trading_simulator.data.ingestion.historical_data_loader import (
-    HISTORICAL_SOURCE, HistoricalDataLoader, SQLiteMarketDataAdapter,
+    BUSINESS_ZONE, HISTORICAL_SOURCE, HistoricalDataLoader, SQLiteMarketDataAdapter,
 )
 
 
@@ -107,6 +107,20 @@ async def switch_historical_session(app: FastAPI, as_of: datetime) -> None:
         new.start_at_session()
 
 
+def _active_session_open(loader: HistoricalDataLoader) -> datetime | None:
+    """Opening time of the active historical simulation, when its day is still in the archive."""
+    try:
+        with SessionFactory() as session:
+            active = SimulationSessionService(session).active_for_source(HISTORICAL_SOURCE)
+            session.rollback()
+    except (ConfigError, SQLAlchemyError, ValueError):
+        return None
+    if active is None:
+        return None
+    opened = active.created_at.replace(tzinfo=active.created_at.tzinfo or UTC)
+    return opened if opened.astimezone(BUSINESS_ZONE).date() in loader.available_days() else None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
@@ -125,7 +139,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logging.getLogger(__name__).warning("REALTIME_TRADING_DISABLED: set MARKET_DATA_SOURCE=SQLITE_HISTORICAL")
     app.state.historical_adapter = None
     if historical:
-        as_of = datetime.fromisoformat(settings.historical_as_of) if settings.historical_as_of else None
+        # No day given (plain start.bat): reopen the day of the simulation in use, so a restart resumes it instead of
+        # landing read-only on the newest day.
+        as_of = datetime.fromisoformat(settings.historical_as_of) if settings.historical_as_of else _active_session_open(market_files)
         app.state.historical_adapter = SQLiteMarketDataAdapter(market_files, as_of)
 
     try:
@@ -149,9 +165,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             try:
                 service = SimulationSessionService(session, clock=adapter.now)
                 active = service.active_for_source(HISTORICAL_SOURCE)
-                if active is None or active.created_at.replace(
-                    tzinfo=active.created_at.tzinfo or UTC,
-                ) != adapter.opens_at:
+                if active is None:
+                    # First run (no simulation at all): open one directly, nothing is archived.
+                    switch_key = f"first-run:{uuid4().hex}"
+                    logging.getLogger(__name__).info("No historical simulation yet: opening the first one.")
+                elif active.created_at.replace(tzinfo=active.created_at.tzinfo or UTC) != adapter.opens_at:
                     read_only_startup = True
                 else:
                     checkpoint = service.historical_checkpoint(active.simulation_session_id)
