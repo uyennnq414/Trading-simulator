@@ -118,7 +118,7 @@ Chi tiết cơ chế khớp, giả định thanh khoản và công thức Analyt
 
 ## Cấu hình (`.env`)
 
-`install.bat` tự tạo `.env` từ [.env.example](.env.example). Bản demo **không cần sửa gì**. File `.env` không được đưa lên Git; không ghi khóa API vào mã nguồn hay log.
+`install.bat` tự tạo `.env` từ [.env.example](.env.example). Bản demo **không cần sửa gì**. 
 
 | Biến | Mặc định | Ý nghĩa |
 | --- | --- | --- |
