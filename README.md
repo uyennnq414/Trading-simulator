@@ -2,7 +2,7 @@
 
 TRADING SIMULATOR là hệ thống mô phỏng giao dịch chứng khoán dựa trên dữ liệu thị trường lịch sử, không hỗ trợ giao dịch realtime hoặc giao dịch bằng tiền thật. Dữ liệu demo là dữ liệu thị trường thực tế đã được thu thập trước từ SSI API (09, 12, 13, 17/11) và NEO WebSocket (10, 11/11), đóng gói sẵn trong 6 ngày: 09, 10, 11, 12, 13/11/2026 (5 phiên liên tiếp) và 17/11/2026. Phạm vi dữ liệu tập trung vào HOSE, phục vụ mô phỏng giao dịch VN30. HNX và UPCoM không nằm trong phạm vi thu thập hiện tại. Giảng viên và người dùng có thể sử dụng trực tiếp dữ liệu demo mà không cần tài khoản API hoặc chạy bộ thu thập dữ liệu. Nếu muốn sử dụng thêm ngày giao dịch ngoài bộ dữ liệu demo, người dùng phải chủ động chạy bộ thu thập dữ liệu tại backend bằng SSI hoặc NEO API. Mỗi lần vận hành chọn một nhà cung cấp chính; một lệnh `collect.bat start` thu đủ 6 nhóm dữ liệu (Master Data, Quote, Trade, Index, OHLCV, Session). Ở chế độ NEO, hai nhóm NEO không có (Trade, OHLCV) được SSI tự bổ sung khi có khóa SSI. Sau khi thu thập, chuẩn hóa và kiểm tra chất lượng thành công, dữ liệu mới đủ điều kiện sẽ tự động được bổ sung vào kho Historical và sử dụng trực tiếp trên Trading Simulator mà không cần chỉnh sửa mã nguồn. Việc mở rộng dữ liệu là tùy chọn, không phải điều kiện bắt buộc để chạy bản demo.
 
-**Trạng thái:** đã kiểm thử trên Linux (chất lượng dữ liệu, độ chính xác tài chính, không dùng dữ liệu tương lai, khôi phục sau sự cố, đồng thời, hiệu năng, hồi quy 66/66) và có bộ kiểm thử tự động `tests/` (46 bài, chạy bằng `test.bat`). Chưa kiểm thử cài đặt trên máy Windows sạch.
+**Trạng thái:** kiểm thử tự động `tests/` (46 bài, chạy bằng `test.bat`). Chưa kiểm thử cài đặt trên máy Windows sạch.
 
 Tài liệu chi tiết:
 
