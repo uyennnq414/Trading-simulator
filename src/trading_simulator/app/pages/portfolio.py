@@ -6,7 +6,10 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from trading_simulator.app.pages.insights import render_portfolio_insights
+
 from trading_simulator.app.frontend_common import (
+    explain,
     ApiResponse,
     BackendClient,
     business_today,
@@ -54,6 +57,11 @@ def render() -> None:
         section_title("Số dư, NAV và vị thế hiện tại", "wallet")
         _render_current_portfolio(client, session_id, account_id)
 
+    with card("pf_insights"):
+        section_title("Phân tích & cảnh báo danh mục", "shield",
+                      note="Tự cập nhật theo mốc đồng hồ mô phỏng; không phải khuyến nghị đầu tư.")
+        render_portfolio_insights(client, session_id, account_id)
+
     default_start, default_end = simulation_day_window()
     with card("pf_nav"):
         section_title("NAV theo kỳ", "analytics")
@@ -96,7 +104,7 @@ def render() -> None:
             with right_chart, card("pf_chart_alloc"):
                 section_title("Phân bổ tài sản", "pie")
                 _render_chart("Phân bổ tài sản", visuals.get("asset_allocation"), "allocation")
-            with st.expander("Lịch sử snapshot NAV", expanded=False):
+            with st.expander("Lịch sử các mốc NAV", expanded=False):
                 _render_snapshot_table(result.data.get("snapshots"))
             st.caption(f"Cập nhật lúc {vi_timestamp(st.session_state.get('portfolio_fetched_at'))}.")
             if result.data.get("next_cursor"):
@@ -240,7 +248,7 @@ def _render_buying_power_and_reservations(
                     {
                         "Order": row.get("order_id"),
                         "Mã": row.get("symbol"),
-                        "Chiều": row.get("side"),
+                        "Chiều": {"BUY": "MUA", "SELL": "BÁN"}.get(str(row.get("side")), row.get("side")),
                         "Tiền giữ": format_vi_integer(row.get("reserved_cash_vnd"), suffix=" VND"),
                         "CK giữ": format_vi_integer(row.get("reserved_securities_quantity")),
                         "Còn lại": format_vi_integer(row.get("remaining_quantity")),
@@ -296,18 +304,18 @@ def _render_settlement_obligations(
             pd.DataFrame(
                 [
                     {
-                        "Settlement ID": row.get("settlement_id"),
+                        "Mã nghĩa vụ": str(row.get("settlement_id"))[:8],
                         "Mã": row.get("symbol"),
-                        "Chiều": row.get("side"),
+                        "Chiều": {"BUY": "MUA", "SELL": "BÁN"}.get(str(row.get("side")), row.get("side")),
                         "Khối lượng": format_vi_integer(row.get("quantity")),
-                        "Trade date": row.get("trade_date"),
+                        "Ngày giao dịch": row.get("trade_date"),
                         "Ngày đến hạn": row.get("due_date") or "Chưa xác định",
-                        "Net value": format_vi_integer(row.get("net_value_vnd"), suffix=" VND"),
+                        "Giá trị thanh toán": format_vi_integer(row.get("net_value_vnd"), suffix=" VND"),
                         "Giá trị giao dịch": format_vi_integer(row.get("gross_value_vnd"), suffix=" VND"),
                         "Phí": format_vi_integer(row.get("fee_vnd"), suffix=" VND"),
                         "Thuế": format_vi_integer(row.get("tax_vnd"), suffix=" VND"),
                         "Trạng thái": display_status(row.get("status")),
-                        "Thông tin": "Chưa đủ lịch thanh toán" if row.get("reason") == "NEEDS_CALENDAR" else "Xem Learning" if row.get("reason") else "—",
+                        "Thông tin": "Chưa đủ lịch thanh toán" if row.get("reason") == "NEEDS_CALENDAR" else explain(row.get("reason")) if row.get("reason") else "—",
                     }
                     for row in rows
                     if isinstance(row, dict)
@@ -375,24 +383,24 @@ def _load_snapshot_page(
 
 def _render_nav_summary(data: dict[str, Any]) -> None:
     first, second, third, fourth = st.columns(4)
-    first.metric("Beginning NAV", format_vi_integer(data.get("beginning_nav"), suffix=" VND"))
-    second.metric("Ending NAV", format_vi_integer(data.get("ending_nav"), suffix=" VND"))
+    first.metric("NAV đầu kỳ", format_vi_integer(data.get("beginning_nav"), suffix=" VND"))
+    second.metric("NAV cuối kỳ", format_vi_integer(data.get("ending_nav"), suffix=" VND"))
     nav_change = data.get("nav_change_vnd")
     third.metric(
-        "NAV Change",
+        "Thay đổi NAV",
         format_vi_integer(nav_change, suffix=" VND"),
         help="Thay đổi NAV có thể bao gồm cả nạp và rút tiền.",
     )
     portfolio_return = data.get("portfolio_return") or {}
     fourth.metric(
-        "Portfolio Return",
+        "Lợi suất danh mục",
         format_fraction_percent(portfolio_return.get("value")),
         help="Hiệu suất danh mục trong khoảng thời gian đã chọn.",
     )
     st.caption(
-        f"Snapshot count: {data.get('snapshot_count', 0)} · "
-        f"Beginning: {vi_timestamp(data.get('beginning_snapshot_at'))} · "
-        f"Ending: {vi_timestamp(data.get('ending_snapshot_at'))}"
+        f"Số mốc NAV: {data.get('snapshot_count', 0)} · "
+        f"đầu kỳ: {vi_timestamp(data.get('beginning_snapshot_at'))} · "
+        f"cuối kỳ: {vi_timestamp(data.get('ending_snapshot_at'))}"
     )
     issues = [item for item in (data.get("data_issues") or []) if item not in {"STALE_NOT_EVALUATED", "TIME_GAPS_NOT_EVALUATED"}]
     if issues:
@@ -405,12 +413,12 @@ def _render_mdd(data: dict[str, Any]) -> None:
     rate = data.get("maximum_drawdown_rate") or {}
     first, second = st.columns(2)
     first.metric(
-        "Maximum Drawdown",
+        "Sụt giảm lớn nhất (VND)",
         format_vi_integer(vnd.get("value"), suffix=" VND"),
         help="Mức giảm lớn nhất của NAV trong kỳ.",
     )
     second.metric(
-        "Maximum Drawdown Rate",
+        "Sụt giảm lớn nhất (%)",
         format_fraction_percent(rate.get("value")),
         help="Tỷ lệ giảm lớn nhất của NAV trong kỳ.",
     )
@@ -426,11 +434,11 @@ def _render_snapshot_table(snapshots: object) -> None:
             continue
         rows.append(
             {
-                "Snapshot ID": item.get("snapshot_id"),
+                "Mã mốc": str(item.get("snapshot_id"))[:8],
                 "Thời điểm": vi_timestamp(item.get("snapshot_at")),
                 "NAV (VND)": format_vi_integer(item.get("nav")),
                 "Loại": item.get("snapshot_type", "UNKNOWN"),
-                "Trading date": item.get("trading_date"),
+                "Ngày giao dịch": item.get("trading_date"),
                 "Nguồn": item.get("source"),
                 "Chất lượng": item.get("quality_status"),
             }

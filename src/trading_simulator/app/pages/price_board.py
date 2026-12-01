@@ -18,6 +18,8 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from trading_simulator.app.frontend_common import (
+    REASONS,
+    explain,
     ApiResponse,
     BackendClient,
     format_vi_integer,
@@ -32,54 +34,11 @@ ORDER_TYPE_LABELS = {"LIMIT": "LO", "ATO": "ATO", "ATC": "ATC", "MTL": "MTL"}
 BOARD_LABELS = {"VN30": "VN30", "HOSE": "HOSE", "HNX": "HNX", "UPCOM": "UPCoM"}
 UP, DOWN, REF, CEIL, FLOOR, MUTED = "#13A36A", "#E5484D", "#C98A00", "#B43BC8", "#0B8FCF", "#6B7C85"
 
-# Backend reasons -> câu giải thích cho người dùng.
-REASONS = {
-    "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED": "Mã không thuộc danh mục mô phỏng VN30 của ngày đang xem. Bạn vẫn xem được thông tin và biểu đồ.",
-    "HISTORICAL_CLOCK_SEEKING": "Đồng hồ đang tua tới mốc đã chọn. Chờ tua xong rồi đặt lệnh.",
-    "HISTORICAL_CLOCK_NOT_RUNNING": "Đồng hồ mô phỏng đang dừng. Nhấn Phát để chạy phiên rồi đặt lệnh.",
-    "HISTORICAL_FRESH_CONFIRMED_DEPTH_REQUIRED": "Chưa có độ sâu thị trường đủ điều kiện trong 5 giây mô phỏng gần nhất (cần phiên khớp lệnh liên tục và Quote hợp lệ).",
-    "HISTORICAL_CONTINUOUS_SESSION_NOT_CONFIRMED": "Ngoài phiên khớp lệnh liên tục. Chỉ đặt lệnh trong phiên liên tục (LO).",
-    "HISTORICAL_REFERENCE_FLOOR_CEILING_REQUIRED": "Chưa có giá tham chiếu/trần/sàn đúng ngày cho mã này nên chưa thể đặt lệnh.",
-    "HISTORICAL_SECURITY_STATUS_NOT_CONFIRMED": "Trạng thái giao dịch của mã đang bị hạn chế hoặc chưa giải nghĩa được.",
-    "HISTORICAL_CONFLICTING_SECURITY_STATUS": "Dữ liệu trạng thái mã mâu thuẫn tại mốc này nên mã tạm khóa.",
-    "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE": "Ngày mô phỏng chưa có bộ quy tắc sàn/lịch giao dịch có nguồn nên chỉ xem dữ liệu, không đặt lệnh.",
-    "READ_ONLY_STARTUP": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
-    "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
-    "SSI_STREAM_NOT_CONNECTED": "Chưa kết nối luồng dữ liệu SSI.",
-    "HISTORICAL_AUCTION_DATA_UNAVAILABLE": "Không có dữ liệu khớp định kỳ thực tế (Trade) của mã trong phiên này nên khóa đặt lệnh phiên định kỳ; chỉ xem dữ liệu.",
-    "HISTORICAL_AUCTION_CLOSED": "Phiên định kỳ của mã đã khớp xong.",
-    "AUCTION_SESSION_REQUIRED": "Lệnh ATO chỉ đặt trong 09:00–09:15, lệnh ATC chỉ đặt trong 14:30–14:45.",
-    "AUCTION_EXECUTION_PENDING": "Đang chờ khớp định kỳ của mã; thử lại sau ít giây.",
-    "AUCTION_CHANGE_NOT_ALLOWED": "Không được sửa/hủy lệnh trong phiên ATO và ATC.",
-    "AUCTION_ORDER_LOCKED": "Lệnh ATO/ATC không sửa/hủy được; phần chưa khớp tự hủy sau phiên định kỳ.",
-    "ORDER_TYPE_NOT_AMENDABLE": "Chỉ sửa được lệnh LO (kể cả phần MTL đã chuyển thành LO).",
-    "does not allow this order": "Loại lệnh không được phép trong phiên hiện tại (ATO: LO/ATO · liên tục: LO/MTL · ATC: LO/ATC).",
-    "do not take a price": "Lệnh ATO/ATC/MTL không nhập giá.",
-    "SSI_FRESH_VALIDATED_BOOK_REQUIRED": "Chưa có sổ lệnh SSI hợp lệ cho mã này.",
-}
 STRUCTURAL_BLOCKERS = {
     "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED", "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE",
     "HISTORICAL_AUCTION_DATA_UNAVAILABLE", "HISTORICAL_AUCTION_CLOSED",
     "READ_ONLY_STARTUP", "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED",
 }
-
-
-def explain(reason: object) -> str:
-    text = str(reason or "")
-    if text in REASONS:
-        return REASONS[text]
-    for key, value in REASONS.items():
-        if key in text:
-            return value
-    if "Insufficient" in text or "insufficient" in text:
-        return "Không đủ sức mua hoặc chứng khoán khả dụng cho lệnh này."
-    if "lot" in text.lower():
-        return "Khối lượng phải là bội số của lô 100 cổ phiếu."
-    if "tick" in text.lower():
-        return "Giá không đúng bước giá của sàn."
-    if "price" in text.lower() and ("limit" in text.lower() or "band" in text.lower()):
-        return "Giá nằm ngoài biên độ trần/sàn."
-    return text or "Thao tác chưa thực hiện được."
 
 
 # ---------------------------------------------------------------- number helpers

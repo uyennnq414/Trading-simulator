@@ -76,9 +76,12 @@ Market Watch có các phần sau:
 
 - bảng giá kiểu công ty chứng khoán;
 - popup chi tiết mã kèm biểu đồ và nút **Đặt lệnh**;
-- sổ lệnh với Sửa/Hủy/Ẩn.
+- sổ lệnh với Sửa/Hủy/Ẩn;
+- tab **Xếp hạng & phân tích thị trường**: độ rộng thị trường, xếp hạng % thay đổi 30 mã, top tăng/giảm/giá trị khớp, nhận định ngắn.
 
-Cả ba trang có chuông thông báo và toast.
+Portfolio có thêm khu **Phân tích & cảnh báo danh mục**: nhận định lãi/lỗ, đóng góp lãi/lỗ theo mã, cảnh báo tập trung (> 25% NAV), lỗ sâu (> 5% giá vốn), sức mua thấp, chờ thanh toán T+2, lệnh LO sắp hết hiệu lực.
+
+Cả ba trang có chuông thông báo và toast. Thanh bên có mô tả mục tiêu, đối tượng và nút **Giới thiệu & phương pháp** (dữ liệu, phương pháp tính, giới hạn). Thanh trên cùng hiển thị trạng thái **Đã kết nối / Mất kết nối** và **Dữ liệu tới** (mốc dữ liệu mới nhất); khi mất kết nối, mọi trang hiện cảnh báo, khóa nút thao tác và không hiển thị số liệu cũ như số thật.
 
 ## Quy tắc giao dịch (tóm tắt)
 

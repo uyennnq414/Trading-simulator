@@ -9,6 +9,7 @@ from functools import lru_cache
 from html import escape
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+import re
 import tomllib
 from typing import Any
 from urllib.parse import urlsplit
@@ -185,6 +186,143 @@ def api_client() -> BackendClient:
     return current
 
 
+# Backend reasons -> câu giải thích cho người dùng.
+REASONS = {
+    "HISTORICAL_VN30_DEMO_SECURITY_REQUIRED": "Mã không thuộc danh mục mô phỏng VN30 của ngày đang xem. Bạn vẫn xem được thông tin và biểu đồ.",
+    "HISTORICAL_CLOCK_SEEKING": "Đồng hồ đang tua tới mốc đã chọn. Chờ tua xong rồi đặt lệnh.",
+    "HISTORICAL_CLOCK_NOT_RUNNING": "Đồng hồ mô phỏng đang dừng. Nhấn Phát để chạy phiên rồi đặt lệnh.",
+    "HISTORICAL_FRESH_CONFIRMED_DEPTH_REQUIRED": "Sổ lệnh của mã chưa được cập nhật trong 5 giây mô phỏng gần nhất nên chưa nhận lệnh (quy tắc chống khớp trên giá cũ). Thử lại sau ít giây.",
+    "HISTORICAL_CONTINUOUS_SESSION_NOT_CONFIRMED": "Ngoài phiên khớp lệnh liên tục. Chỉ đặt lệnh trong phiên liên tục (LO).",
+    "HISTORICAL_REFERENCE_FLOOR_CEILING_REQUIRED": "Chưa có giá tham chiếu/trần/sàn đúng ngày cho mã này nên chưa thể đặt lệnh.",
+    "HISTORICAL_SECURITY_STATUS_NOT_CONFIRMED": "Trạng thái giao dịch của mã đang bị hạn chế hoặc chưa giải nghĩa được.",
+    "HISTORICAL_CONFLICTING_SECURITY_STATUS": "Dữ liệu trạng thái mã mâu thuẫn tại mốc này nên mã tạm khóa.",
+    "HISTORICAL_EXCHANGE_RULES_UNAVAILABLE": "Ngày mô phỏng chưa có bộ quy tắc sàn/lịch giao dịch có nguồn nên chỉ xem dữ liệu, không đặt lệnh.",
+    "READ_ONLY_STARTUP": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
+    "READ_ONLY_STARTUP_ORDER_CREATION_DISABLED": "Ứng dụng đang ở chế độ chỉ xem. Mở một phiên mô phỏng mới để đặt lệnh.",
+    "SSI_STREAM_NOT_CONNECTED": "Chưa kết nối luồng dữ liệu SSI.",
+    "HISTORICAL_AUCTION_DATA_UNAVAILABLE": "Không có dữ liệu khớp định kỳ thực tế (Trade) của mã trong phiên này nên khóa đặt lệnh phiên định kỳ; chỉ xem dữ liệu.",
+    "HISTORICAL_AUCTION_CLOSED": "Phiên định kỳ của mã đã khớp xong.",
+    "AUCTION_SESSION_REQUIRED": "Lệnh ATO chỉ đặt trong 09:00–09:15, lệnh ATC chỉ đặt trong 14:30–14:45.",
+    "AUCTION_EXECUTION_PENDING": "Đang chờ khớp định kỳ của mã; thử lại sau ít giây.",
+    "AUCTION_CHANGE_NOT_ALLOWED": "Không được sửa/hủy lệnh trong phiên ATO và ATC.",
+    "AUCTION_ORDER_LOCKED": "Lệnh ATO/ATC không sửa/hủy được; phần chưa khớp tự hủy sau phiên định kỳ.",
+    "ORDER_TYPE_NOT_AMENDABLE": "Chỉ sửa được lệnh LO (kể cả phần MTL đã chuyển thành LO).",
+    "does not allow this order": "Loại lệnh không được phép trong phiên hiện tại (ATO: LO/ATO · liên tục: LO/MTL · ATC: LO/ATC).",
+    "do not take a price": "Lệnh ATO/ATC/MTL không nhập giá.",
+    "SSI_FRESH_VALIDATED_BOOK_REQUIRED": "Chưa có sổ lệnh SSI hợp lệ cho mã này.",
+    "HISTORICAL_SWITCH_UNAVAILABLE": "Ứng dụng đang ở chế độ chỉ xem nên chưa mở được phiên mới. Chạy lại start.bat rồi thử lại.",
+    "HISTORICAL_DAY_UNAVAILABLE": "Ngày này không có trong kho dữ liệu (hoặc file dữ liệu bị hỏng).",
+    "HISTORICAL_CLOCK_TRANSITION_UNAVAILABLE": "Đồng hồ mô phỏng không thực hiện được thao tác này ở trạng thái hiện tại.",
+    "HISTORICAL_SETTLEMENT_UNAVAILABLE": "Chỉ tiến tới T+2 được sau khi ngày giao dịch kết thúc (15:00).",
+    "HISTORICAL_SESSION_UNAVAILABLE": "Chưa có phiên mô phỏng đang hoạt động cho ngày này.",
+    "HISTORICAL_STREAM_INTERRUPTED": "Luồng đọc dữ liệu lịch sử bị gián đoạn. Mở lại phiên để tiếp tục.",
+    "HISTORICAL_CLOCK_NOT_AVAILABLE": "Chưa có đồng hồ mô phỏng.",
+    "NO_ACTIVE_SIMULATION_SESSION": "Chưa có phiên mô phỏng đang hoạt động. Mở phiên mới ở nút Đổi ngày mô phỏng.",
+    "SEEK_TARGET_REQUIRED": "Chưa chọn mốc giờ để tua tới.",
+    "Insufficient available cash.": "Không đủ tiền khả dụng cho lệnh này.",
+    "Insufficient available securities.": "Không đủ chứng khoán khả dụng để bán.",
+    "Idempotency key conflicts": "Yêu cầu trùng với một lệnh đã gửi trước đó.",
+    "Backend không phản hồi trong thời hạn chờ.": "Máy chủ dữ liệu phản hồi quá lâu. Thử lại sau ít giây.",
+    "Không kết nối được FastAPI backend.": "Không kết nối được máy chủ dữ liệu (FastAPI). Kiểm tra cửa sổ chạy start.bat.",
+}
+
+
+def explain(reason: object) -> str:
+    text = str(reason or "")
+    if text in REASONS:
+        return REASONS[text]
+    for key, value in REASONS.items():
+        if key in text:
+            return value
+    if "Insufficient" in text or "insufficient" in text:
+        return "Không đủ sức mua hoặc chứng khoán khả dụng cho lệnh này."
+    if "lot" in text.lower():
+        return "Khối lượng phải là bội số của lô 100 cổ phiếu."
+    if "tick" in text.lower():
+        return "Giá không đúng bước giá của sàn."
+    if "price" in text.lower() and ("limit" in text.lower() or "band" in text.lower()):
+        return "Giá nằm ngoài biên độ trần/sàn."
+    if re.fullmatch(r"[A-Z0-9_]{6,}", text):
+        return f"Thao tác chưa thực hiện được (mã kỹ thuật: {text})."
+    return text or "Thao tác chưa thực hiện được."
+
+
+@st.dialog("Giới thiệu & phương pháp", width="large")
+def about_dialog() -> None:
+    intro, data_tab, method, limits = st.tabs(["Giới thiệu", "Dữ liệu", "Phương pháp tính", "Giới hạn"])
+    with intro:
+        st.markdown(
+            "**Trading Simulator** là trình mô phỏng giao dịch cổ phiếu **VN30 (HOSE)** trên dữ liệu thị trường "
+            "lịch sử thật, với tài khoản ảo **1.000.000.000 VND**.\n\n"
+            "**Mục tiêu sử dụng**\n"
+            "- Luyện đặt lệnh LO, ATO, ATC, MTL và quản lý danh mục theo đúng quy tắc HOSE, không dùng tiền thật.\n"
+            "- Hiểu lệnh được khớp ra sao: giá khớp, trượt giá, tỷ lệ khớp, thanh toán T+2.\n"
+            "- Đánh giá kết quả: NAV, lãi/lỗ, lợi suất, mức sụt giảm lớn nhất (drawdown).\n\n"
+            "**Đối tượng người dùng**: sinh viên tài chính – ngân hàng, nhà đầu tư mới muốn làm quen với cơ chế "
+            "khớp lệnh trên HOSE, giảng viên cần công cụ minh họa trên lớp.\n\n"
+            "**Cách dùng nhanh**\n"
+            "1. **Đổi ngày mô phỏng** → chọn ngày và phiên (cả ngày, sáng, chiều).\n"
+            "2. Nhấn **Phát**, chọn một mã trên bảng giá để xem chi tiết, biểu đồ và **Đặt lệnh**.\n"
+            "3. Xem **Portfolio** (tiền, NAV, lãi/lỗ, T+2, phân tích & cảnh báo) và **Execution Analytics** "
+            "(hiệu quả thực thi, lợi suất, drawdown)."
+        )
+    with data_tab:
+        st.markdown(
+            "- **6 ngày giao dịch**: 09, 10, 11, 12, 13/11/2026 (5 phiên liên tiếp) và 17/11/2026, rổ 30 mã VN30 HOSE "
+            "cùng chỉ số VNINDEX, VN30.\n"
+            "- **Nguồn**: SSI FastConnect (09, 12, 13, 17/11); NEO WebSocket cho bảng giá, chỉ số, trạng thái phiên và "
+            "luồng khớp lệnh SSI (10, 11/11). Nến ngày 28/09–27/11 cho biểu đồ 1 tháng, đã đưa về giá thực "
+            "(bỏ điều chỉnh cổ tức/chia tách xảy ra sau ngày đó).\n"
+            "- **Đồng hồ mô phỏng** phát lại dữ liệu theo đúng thứ tự thời gian ghi nhận. Ở mỗi thời điểm, mọi màn hình "
+            "và bộ khớp lệnh chỉ dùng dữ liệu đã ghi nhận **trước** thời điểm đó (không dùng dữ liệu tương lai); "
+            "nến ngày của ngày đang phát chỉ có sau 15:00.\n"
+            "- **\"Dữ liệu tới\"** (góc trên phải) là mốc thời gian của dữ liệu mới nhất đang dùng; chấm "
+            "**Đã kết nối / Mất kết nối** cho biết trạng thái máy chủ dữ liệu.\n"
+            "- Mỗi ngày đều qua kiểm tra chất lượng khi thu thập (độ phủ bảng giá 100%, khoảng hở dài nhất 2–19 giây)."
+        )
+    with method:
+        st.markdown(
+            "**Khớp lệnh phiên liên tục (09:15–11:30, 13:00–14:30)**\n"
+            "- Lệnh ăn ngay (giá chạm phía đối ứng) khớp theo **3 mức giá đang hiển thị** trên bảng giá; lượng khả dụng "
+            "= lượng hiển thị trừ phần đã khớp ở mức đó trong 60 giây gần nhất.\n"
+            "- Lệnh chờ khớp khi dữ liệu có **giao dịch thực tế chạm hoặc xuyên** giá đặt; chạm đúng giá thì phải chờ "
+            "hết hàng đợi phía trước. Ưu tiên giá rồi thời gian.\n"
+            "- Sổ lệnh phải được cập nhật trong **5 giây mô phỏng** gần nhất; nếu cũ hơn, lệnh tạm không nhận.\n"
+            "- **MTL** khớp ngay theo các mức giá hiển thị; phần còn lại chuyển thành LO tại giá khớp cuối ± 1 bước giá "
+            "(trong biên độ), không khớp được thì hủy.\n\n"
+            "**Phiên định kỳ ATO (09:00–09:15) và ATC (14:30–14:45)**\n"
+            "- Khớp tại **giá khớp định kỳ thực tế** của mã; mỗi chiều chỉ dùng tối đa **20%** khối lượng khớp định kỳ "
+            "thực tế, chia chung cho mọi lệnh; ưu tiên theo QĐ 22/QĐ-HĐTV (16/03/2026), Điều 22. Lệnh mua ATO/ATC/MTL "
+            "giữ chỗ tiền theo giá trần.\n\n"
+            "**Quy tắc sàn**: bước giá, biên độ trần/sàn, lô 100 cổ phiếu theo luật HOSE; lệnh LO hết hiệu lực cuối ngày; "
+            "không sửa/hủy lệnh trong ATO/ATC.\n\n"
+            "**Tài chính**\n"
+            "- Phí, thuế = 0. Giá vốn = bình quân gia quyền các lần mua.\n"
+            "- Giá định giá = giá khớp gần nhất trước đồng hồ (nếu chưa có thì giá cuối của bảng giá).\n"
+            "- **NAV** = tiền + giá trị chứng khoán − nghĩa vụ phải trả; **lãi/lỗ chưa thực hiện** = KL × (giá định giá − giá vốn).\n"
+            "- **T+2**: tiền và cổ phiếu được thanh toán sau 2 ngày làm việc theo lịch nghỉ HOSE.\n\n"
+            "**Phân tích**\n"
+            "- **Lợi suất danh mục** = NAV cuối kỳ / NAV đầu kỳ − 1; **drawdown lớn nhất** = mức giảm lớn nhất của NAV "
+            "so với đỉnh trước đó.\n"
+            "- **Tỷ lệ khớp** = KL đã khớp / KL đặt; **trượt giá** = chênh lệch giữa giá khớp bình quân và giá tham chiếu "
+            "lúc đặt lệnh (giá bán 1 khi mua, giá mua 1 khi bán).\n"
+            "- **Xếp hạng thị trường** = % thay đổi so với giá tham chiếu và giá trị khớp tới mốc đang xem."
+        )
+    with limits:
+        st.markdown(
+            "- **Thị trường không phản ứng với lệnh của bạn**: dữ liệu là dữ liệu đã ghi lại, nên lệnh lớn không làm "
+            "giá thay đổi như thực tế. Các giả định 20% thanh khoản định kỳ và 5 giây là lựa chọn mô phỏng.\n"
+            "- **Chỉ 30 mã VN30, chỉ 6 ngày có sẵn**; HNX/UPCoM chưa có dữ liệu. Muốn thêm ngày phải chạy bộ thu thập "
+            "(collect.bat) với SSI hoặc NEO.\n"
+            "- **Mỗi phiên mô phỏng là một ngày**: cổ phiếu mua chỉ về sau T+2 nên chưa bán được trong cùng phiên; vì "
+            "vậy lãi/lỗ **đã thực hiện**, tỷ lệ thắng, profit factor… thường chưa có số liệu.\n"
+            "- **Không tính phí, thuế, ký quỹ**; một tài khoản dùng chung cho cả ứng dụng (chưa có nhiều người dùng).\n"
+            "- Ngày 10/11 thiếu dữ liệu khớp lệnh sau 14:29 nên không có ATC; ngày 09/11 lấy giá tham chiếu/trần/sàn "
+            "từ dữ liệu tổng hợp ngày SSI.\n"
+            "- Kết quả chỉ phục vụ học tập, **không phải khuyến nghị đầu tư**."
+        )
+
+
 def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
     settings = frontend_settings()
     with st.sidebar:
@@ -199,6 +337,14 @@ def render_sidebar(client: BackendClient, *, pages: list | None = None) -> None:
             f"<div class='sim-badge'>{mode_badge}</div>",
             unsafe_allow_html=True,
         )
+        st.markdown(
+            "<div class='product-pitch'><b>Luyện giao dịch cổ phiếu VN30</b> trên dữ liệu thị trường lịch sử thật, "
+            "theo đúng quy tắc khớp lệnh HOSE, không dùng tiền thật.<br>"
+            "<span>Dành cho sinh viên tài chính, nhà đầu tư mới và giảng viên.</span></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("Giới thiệu & phương pháp", icon=":material/info:", use_container_width=True, key="about_open"):
+            st.session_state["_about_dialog_open"] = True  # hộp thoại phải mở ở vùng chính, không mở trong sidebar
         if pages:
             for page in pages:
                 st.page_link(page, label=page.title, icon=page.icon, use_container_width=True)
@@ -437,6 +583,7 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     source = settings.market_data_source.upper()
     source_label = {"SSI": "SSI Realtime", "SSI_REALTIME": "SSI Realtime", "SQLITE_HISTORICAL": "SQLite lịch sử"}.get(source, source)
     connected = False
+    failure: ApiResponse | None = None
     clock_at = datetime.now(_BUSINESS_TZ)
     clock_note = "Giờ Việt Nam"
     if source == "SQLITE_HISTORICAL":
@@ -444,6 +591,7 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
         data = market.data if market.ok and isinstance(market.data, dict) else {}
         st.session_state["frontend_market_sessions"] = data
         connected = market.ok
+        failure = None if market.ok else market
         if data.get("as_of"):
             try:
                 clock_at = datetime.fromisoformat(str(data["as_of"]).replace("Z", "+00:00")).astimezone(_BUSINESS_TZ)
@@ -458,27 +606,45 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     session_status = f" ({escape(status)})" if status else ""
     session_class = "chip-green" if status == "ACTIVE" else "chip-muted"
     avatar = escape((account_id[:1] or "S").upper()) if account_id else "S"
-    connection_title = "Đã kết nối dữ liệu" if connected else "Chưa xác nhận kết nối dữ liệu"
+    connection_title = "Đã kết nối máy chủ dữ liệu" if connected else "Mất kết nối máy chủ dữ liệu"
+    connection_text = "Đã kết nối" if connected else "Mất kết nối"
     left_html = (
         "<div class='ts-topbar ts-topbar-split'><div class='ts-topbar-left'>"
         "<div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>"
-        f"{icon('user')}<span>Tài khoản cơ sở: <b>{account_label}</b></span>{icon('chevron')}</div>"
+        f"{icon('user')}<span>Tài khoản: <b>{account_label}</b></span>{icon('chevron')}</div>"
         f"<div class='ts-chip {session_class}'>{icon('calendar')}<span>Phiên: {session_label}{session_status}</span></div>"
-        f"<div class='ts-chip chip-soft' title='{connection_title}'>{icon('database')}<span>Nguồn dữ liệu: {escape(source_label)}</span>"
+        f"<div class='ts-chip chip-soft' title='{connection_title}'>{icon('database')}<span>Dữ liệu: {escape(source_label)} · "
+        f"<b class='ts-conn-text {'on' if connected else 'off'}'>{connection_text}</b></span>"
         f"<i class='ts-conn {'on' if connected else 'off'}'></i></div>"
         "</div></div>"
     )
     right_html = (
         "<div class='ts-topbar ts-topbar-split ts-topbar-end'><div class='ts-topbar-right'>"
-        f"<div class='ts-clock' title='{clock_note}'>{clock_at:%H:%M:%S}<span class='sep'></span>{clock_at:%d/%m/%Y}</div>"
+        f"<div class='ts-clock' title='{clock_note}'><span class='ts-clock-label'>"
+        f"{'Dữ liệu tới' if clock_note == 'Đồng hồ mô phỏng' else 'Giờ máy'}</span>"
+        f"{clock_at:%H:%M:%S}<span class='sep'></span>{clock_at:%d/%m/%Y}</div>"
         f"<div class='ts-avatar'>{avatar}</div></div></div>"
     )
-    left, bell, right = st.columns([7.2, 0.9, 2.2], vertical_alignment="center", gap="small")
+    left, bell, right = st.columns([7.15, 0.6, 2.65], vertical_alignment="center", gap="small")
     left.markdown(left_html, unsafe_allow_html=True)
     with bell:
         render_notification_center(client)
     right.markdown(right_html, unsafe_allow_html=True)
     st.markdown("<div class='ts-topbar-rule'></div>", unsafe_allow_html=True)
+    if st.session_state.pop("_about_dialog_open", False):
+        about_dialog()
+    st.session_state["frontend_backend_down"] = not connected
+    if not connected:
+        if failure is not None and failure.status_code is None:
+            reason = ("Không kết nối được máy chủ dữ liệu (FastAPI). Kiểm tra cửa sổ chạy start.bat, hoặc chạy lại "
+                      "start.bat; trang tự kết nối lại khi máy chủ hoạt động.")
+        else:
+            code = failure.status_code if failure is not None else "?"
+            reason = f"Máy chủ dữ liệu trả lỗi (mã {code}). Thử tải lại trang sau ít giây."
+        st.error(f"**Mất kết nối dữ liệu.** {reason} Các số liệu bên dưới **chưa được cập nhật** và các thao tác "
+                 "đặt lệnh, phát đồng hồ tạm khóa.", icon=":material/cloud_off:")
+        if st.button("Thử kết nối lại", icon=":material/refresh:", key="reconnect_backend"):
+            st.rerun()
 
 
 # ---------------------------------------------------------------- Order notifications
@@ -538,7 +704,7 @@ def toast_failure(title: str, response: object) -> None:
     if isinstance(response, ApiResponse):
         detail = response.data.get("detail") if isinstance(response.data, dict) else None
         reason = detail.get("reason") if isinstance(detail, dict) else detail or response.message
-    st.toast(f"**{title}**  \nLý do: {reason or 'không xác định'}", icon=":material/error:", duration=5)
+    st.toast(f"**{title}**  \nLý do: {explain(reason) if reason else 'không xác định'}", icon=":material/error:", duration=5)
 
 
 def _load_notifications(client: BackendClient, scope: tuple[str, str]) -> dict[str, Any]:
@@ -670,8 +836,12 @@ def render_api_response_error(response: ApiResponse, *, title: str = "Dữ liệ
     reason = detail.get("reason") if isinstance(detail, dict) else None
     if reason == "SOURCE_MISMATCH":
         st.warning("Tài khoản này sử dụng nguồn dữ liệu khác với SSI hiện tại. Chọn tài khoản phù hợp để xem dữ liệu.")
+    elif isinstance(response, ApiResponse) and response.status_code is None:
+        st.warning("Không kết nối được máy chủ dữ liệu nên chưa tải được phần này. Số liệu không được hiển thị để tránh hiểu nhầm.")
     elif isinstance(response, ApiResponse) and response.status_code == 404:
         st.info("Chưa có dữ liệu cho tài khoản hoặc khoảng thời gian đã chọn.")
+    elif reason or isinstance(detail, str):
+        st.warning(explain(reason or detail))
     else:
         st.warning("Chưa thể tải dữ liệu. Vui lòng thử lại sau.")
 
@@ -1139,6 +1309,22 @@ div[role="dialog"], [data-testid="stDialog"] [role="dialog"] { border-radius:20p
 .mw-session { height:112px; }
 .stVerticalBlock[class*="st-key-card_mw_orders"] h4 { display:none; }
 @media(max-width:900px) { .block-container { padding:1rem .8rem; } .page-title { font-size:1.5rem !important; } .ts-clock { display:none; } }
+/* Nút bị khóa trông khác hẳn (kể cả nút chính màu xanh). */
+.stButton > button:disabled, .stFormSubmitButton > button:disabled { opacity:.42 !important; cursor:not-allowed !important;
+  filter:grayscale(.6); box-shadow:none !important; transform:none !important; }
+.product-pitch { font-size:.8rem; line-height:1.45; color:#41535E; background:#F2FAF6; border:1px solid #DCEFE6;
+  border-radius:12px; padding:.6rem .75rem; margin:.35rem 0 .6rem 0; }
+.product-pitch b { color:#0F2A3A; }
+.product-pitch span { display:block; margin-top:.3rem; color:#5E7480; }
+.ts-clock-label { font-size:.7rem; font-weight:600; color:var(--ts-muted); white-space:nowrap; }
+.ts-clock { white-space:nowrap; }
+.ts-conn-text.on { color:#16805D; } .ts-conn-text.off { color:#E5484D; }
+.mw-insight { background:#fff; border:1px solid var(--ts-line); border-radius:14px; padding:.75rem .95rem; margin-bottom:.5rem; }
+.mw-insight b { color:#0F2A3A; }
+.mw-alert { border-radius:12px; padding:.55rem .8rem; margin-bottom:.4rem; font-size:.88rem; border:1px solid; }
+.mw-alert.warn { background:#FFF8E6; border-color:#F3DFA6; color:#7A5600; }
+.mw-alert.info { background:#EEF6FF; border-color:#CFE3FA; color:#1D4F86; }
+.mw-alert.ok { background:#EAF7F0; border-color:#CDEBDB; color:#16805D; }
 /* ---- Chuyển động: chỉ chạy khi một khối MỚI xuất hiện (đổi trang, đổi tab, mở hộp thoại); khối đang tự làm mới
    (đồng hồ, bảng giá khi phát) được Streamlit giữ nguyên nên không nhấp nháy. ---- */
 @keyframes ts-rise { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:none; } }

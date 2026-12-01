@@ -12,6 +12,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from trading_simulator.app.frontend_common import (
+    explain,
     ApiResponse,
     BackendClient,
     business_today,
@@ -28,6 +29,7 @@ from trading_simulator.app.frontend_common import (
     vi_timestamp,
 )
 from trading_simulator.app.pages import price_board
+from trading_simulator.app.pages.insights import render_market_ranking
 from trading_simulator.app.runtime_switch import LOG_FILE, historical_days, schedule_restart, start_arguments
 
 
@@ -134,7 +136,8 @@ def _render_source_controls(client: BackendClient, *, historical: bool, session_
                 st.session_state["_close_switch_popover"] = True
                 st.rerun()
             if switched.status_code not in (404, 405):
-                st.error(f"Chưa mở được phiên mới ({switched.message or switched.status_code}).")
+                detail = switched.data.get("detail") if isinstance(switched.data, dict) else None
+                st.error(f"Chưa mở được phiên mới. {explain(detail or switched.message or switched.status_code)}")
                 return
             try:
                 # Older API without in-process switch: restart FastAPI with the new day.
@@ -303,19 +306,23 @@ def _render_historical_market(client: BackendClient) -> None:
             _render_source_controls(client, historical=True, session_data=session_data)
     st.fragment(_historical_live, run_every=3.0 if running else None)(client)
     st.write("")
-    below = st.tabs(["Sổ lệnh & tài khoản", "Quy tắc sàn", "Tổng hợp cuối ngày"])
+    below = st.tabs(["Sổ lệnh & tài khoản", "Xếp hạng & phân tích thị trường", "Quy tắc sàn", "Tổng hợp cuối ngày"])
     with below[0]:
         _render_orders()
+    with below[1]:
+        with st.container(key="card_mw_ranking"):
+            section_title("Xếp hạng & phân tích thị trường VN30", "analytics")
+            render_market_ranking(client)
     selected = st.session_state.get("stock_dialog_symbol") or "ACB"
     try:
         day = date.fromisoformat(session_data["trading_date"])
     except (KeyError, TypeError, ValueError):
         day = None
-    with below[1]:
+    with below[2]:
         with st.container(key="card_mw_rules"):
             section_title("Quy tắc sàn và điều kiện giao dịch", "shield")
             render_exchange_rules(client, key="historical_rules", symbol=selected, on_date=day)
-    with below[2]:
+    with below[3]:
         with st.container(key="card_mw_summary"):
             section_title("Tổng hợp cuối ngày", "analytics")
             symbol = st.text_input("Mã", value=selected, key="historical_summary_symbol").strip().upper()

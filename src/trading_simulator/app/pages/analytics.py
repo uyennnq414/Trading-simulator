@@ -165,10 +165,10 @@ def _load_page(
 
 def _render_return_metrics(data: dict[str, Any]) -> None:
     fields = (
-        ("Portfolio Return", data.get("portfolio_return"), "fraction"),
-        ("NAV Change", _metric(data.get("nav_change_status"), data.get("nav_change_vnd"), None), "vnd"),
-        ("Maximum Drawdown", data.get("maximum_drawdown_rate"), "fraction"),
-        ("Drawdown VND", data.get("maximum_drawdown_vnd"), "vnd"),
+        ("Lợi suất danh mục", data.get("portfolio_return"), "fraction"),
+        ("Thay đổi NAV", _metric(data.get("nav_change_status"), data.get("nav_change_vnd"), None), "vnd"),
+        ("Sụt giảm lớn nhất (%)", data.get("maximum_drawdown_rate"), "fraction"),
+        ("Sụt giảm lớn nhất (VND)", data.get("maximum_drawdown_vnd"), "vnd"),
     )
     for column, (label, value, kind) in zip(st.columns(4), fields, strict=True):
         _metric_card(column, label, value, kind)
@@ -185,10 +185,10 @@ def _render_execution_metrics(data: dict[str, Any]) -> None:
         ("Chưa khớp", "unfilled_count", format_vi_integer),
         ("Đã hủy", "cancelled_count", format_vi_integer),
         ("Số lượt khớp", "execution_count", format_vi_integer),
-        ("Fill Rate", "fill_rate", format_fraction_percent),
+        ("Tỷ lệ khớp (KL)", "fill_rate", format_fraction_percent),
         ("Giá khớp bình quân (VND)", "average_fill_price_vnd", format_vi_decimal),
-        ("Slippage (VND)", "slippage_vnd", format_vi_integer),
-        ("Slippage (bps)", "slippage_bps", lambda value: format_vi_decimal(Decimal(str(value)).quantize(Decimal("0.01")).normalize()) if value is not None else "—"),
+        ("Trượt giá (VND)", "slippage_vnd", format_vi_integer),
+        ("Trượt giá (bps)", "slippage_bps", lambda value: format_vi_decimal(Decimal(str(value)).quantize(Decimal("0.01")).normalize()) if value is not None else "—"),
         ("Khớp đầu tiên (ms)", "first_fill_ms", format_vi_decimal),
         ("Khớp trung bình (ms)", "average_fill_ms", format_vi_decimal),
         ("Khớp đủ (ms)", "full_fill_ms", format_vi_decimal),
@@ -200,7 +200,7 @@ def _render_execution_metrics(data: dict[str, Any]) -> None:
     labels = {"PENDING": "Chờ khớp", "PARTIALLY_FILLED": "Khớp một phần", "FILLED": "Khớp đủ",
               "CANCELED": "Đã hủy", "REJECTED": "Bị từ chối", "EXPIRED": "Hết hạn"}
     if data.get("fill_rate_reason"):
-        st.caption("Chưa đủ lịch sử khối lượng để tính Fill Rate.")
+        st.caption("Chưa đủ lịch sử khối lượng để tính tỷ lệ khớp.")
     if statuses:
         st.caption(" · ".join(f"{label}: {statuses.get(key, 0)}" for key, label in labels.items()))
         st.caption(f"Lệnh có mốc so sánh: {data['orders_with_reference']} · thiếu mốc: {data['orders_without_reference']}.")
@@ -213,8 +213,8 @@ def _render_execution_metrics(data: dict[str, Any]) -> None:
             "Khớp trung bình (ms)": format_vi_decimal(row["average_fill_ms"]),
             "Khớp đủ (ms)": format_vi_decimal(row["full_fill_ms"]),
             "Giá khớp bình quân": format_vi_decimal(row["average_fill_price_vnd"]),
-            "Slippage (VND)": format_vi_integer(row["slippage_vnd"]),
-            "Slippage (bps)": format_vi_decimal(row["slippage_bps"]),
+            "Trượt giá (VND)": format_vi_integer(row["slippage_vnd"]),
+            "Trượt giá (bps)": format_vi_decimal(row["slippage_bps"]),
         } for row in data["orders"]]), hide_index=True, use_container_width=True)
 
 
@@ -233,26 +233,30 @@ def _render_pnl_and_trades(attribution: dict[str, Any]) -> None:
     )
 
     trade_fields = (
-        ("Execution Count", "execution_count", "count"),
-        ("Closed Trade Count", "closed_trade_count", "count"),
-        ("Incomplete Episodes", "incomplete_episode_count", "count"),
-        ("Win Rate", "win_rate", "fraction"),
-        ("Average Profit", "average_profit", "vnd"),
-        ("Average Loss", "average_loss", "vnd"),
-        ("Profit Factor", "profit_factor", "decimal"),
-        ("Payoff Ratio", "payoff_ratio", "decimal"),
-        ("Expectancy", "expectancy", "vnd"),
-        ("Average Holding Period (seconds)", "average_holding_period", "decimal"),
+        ("Số lần khớp", "execution_count", "count"),
+        ("Giao dịch đã đóng", "closed_trade_count", "count"),
+        ("Vị thế chưa đóng", "incomplete_episode_count", "count"),
+        ("Tỷ lệ thắng", "win_rate", "fraction"),
+        ("Lãi bình quân", "average_profit", "vnd"),
+        ("Lỗ bình quân", "average_loss", "vnd"),
+        ("Hệ số lợi nhuận", "profit_factor", "decimal"),
+        ("Tỷ lệ lãi/lỗ", "payoff_ratio", "decimal"),
+        ("Kỳ vọng mỗi giao dịch", "expectancy", "vnd"),
+        ("Thời gian nắm giữ TB (giây)", "average_holding_period", "decimal"),
     )
     columns = st.columns(5)
     for index, (label, key, kind) in enumerate(trade_fields):
         _metric_card(columns[index % len(columns)], label, attribution.get(key), kind)
+    if not (attribution.get("closed_trade_count") or {}).get("value"):
+        st.caption("Các chỉ tiêu chất lượng giao dịch (tỷ lệ thắng, hệ số lợi nhuận…) chỉ có khi có giao dịch đã đóng "
+                   "(mua rồi bán). Trong mô phỏng một ngày, cổ phiếu mua chỉ về sau T+2 nên thường chưa bán được; "
+                   "xem lãi/lỗ chưa thực hiện ở trên và mục Phân tích & cảnh báo ở trang Portfolio.")
 
 
 def _render_attribution(attribution: dict[str, Any]) -> None:
     allocations = (
-        ("Asset Allocation", "asset_allocation"),
-        ("Stock Concentration", "stock_concentration"),
+        ("Phân bổ tài sản", "asset_allocation"),
+        ("Tỷ trọng theo mã", "stock_concentration"),
     )
     for label, key in allocations:
         metric = attribution.get(key)
@@ -271,7 +275,7 @@ def _render_attribution(attribution: dict[str, Any]) -> None:
             render_unavailable("API chưa trả allocation values.")
             continue
         rows = [
-            {"Nhóm": name, "Tỷ trọng": format_fraction_percent(value)}
+            {"Nhóm": _VI_GROUP.get(str(name), name), "Tỷ trọng": format_fraction_percent(value)}
             for name, value in values.items()
         ]
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
@@ -280,10 +284,10 @@ def _render_attribution(attribution: dict[str, Any]) -> None:
 def _render_charts(visualizations: dict[str, Any]) -> None:
     st.caption("Biểu đồ theo khoảng thời gian đã chọn.")
     chart_definitions = (
-        ("Equity Curve", "equity_curve", "line"),
-        ("Drawdown Chart", "drawdown_chart", "drawdown"),
-        ("Asset Allocation", "asset_allocation", "allocation"),
-        ("Stock Concentration", "stock_concentration", "allocation"),
+        ("Đường NAV (equity curve)", "equity_curve", "line"),
+        ("Mức sụt giảm từ đỉnh (drawdown)", "drawdown_chart", "drawdown"),
+        ("Phân bổ tài sản", "asset_allocation", "allocation"),
+        ("Tỷ trọng theo mã", "stock_concentration", "allocation"),
     )
     for start in range(0, len(chart_definitions), 2):
         columns = st.columns(2)
@@ -336,7 +340,7 @@ def _render_chart(title: str, series: object, chart_type: str) -> None:
         return
 
     if chart_type == "allocation":
-        labels = [row.get("label") for row in rows]
+        labels = [_VI_GROUP.get(str(row.get("label")), row.get("label")) for row in rows]
         weights = [_chart_number(row.get("weight")) for row in rows]
         if any(label is None or weight is None for label, weight in zip(labels, weights, strict=True)):
             render_unavailable("Allocation API points không đầy đủ.")
@@ -353,13 +357,13 @@ def _render_snapshot_page(data: dict[str, Any]) -> None:
         return
     rows = [
         {
-            "Snapshot ID": row.get("snapshot_id"),
+            "Mã mốc": str(row.get("snapshot_id"))[:8],
             "Thời điểm": vi_timestamp(row.get("snapshot_at")),
             "NAV (VND)": format_vi_integer(row.get("nav")),
-            "Source": row.get("source"),
-            "Type": row.get("snapshot_type"),
-            "Trading date": row.get("trading_date"),
-            "Quality": row.get("quality_status"),
+            "Nguồn": row.get("source"),
+            "Loại": row.get("snapshot_type"),
+            "Ngày giao dịch": row.get("trading_date"),
+            "Chất lượng": row.get("quality_status"),
         }
         for row in snapshots
         if isinstance(row, dict)
@@ -370,11 +374,27 @@ def _render_snapshot_page(data: dict[str, Any]) -> None:
         st.caption("Các chỉ tiêu bao quát toàn bộ kỳ đang xem.")
 
 
+_VI_GROUP = {"CASH": "Tiền", "SECURITIES": "Chứng khoán", "cash": "Tiền", "securities": "Chứng khoán"}
+_METRIC_HELP = {
+    "Lợi suất danh mục": "NAV cuối kỳ / NAV đầu kỳ − 1.",
+    "Thay đổi NAV": "NAV cuối kỳ − NAV đầu kỳ (VND).",
+    "Sụt giảm lớn nhất (%)": "Mức giảm lớn nhất của NAV so với đỉnh trước đó trong kỳ, tính theo %.",
+    "Sụt giảm lớn nhất (VND)": "Mức giảm lớn nhất của NAV so với đỉnh trước đó trong kỳ, tính theo VND.",
+    "Lãi/lỗ đã thực hiện": "Lãi/lỗ của phần cổ phiếu đã bán, so với giá vốn bình quân.",
+    "Lãi/lỗ chưa thực hiện (cuối kỳ)": "KL đang nắm giữ × (giá định giá − giá vốn) tại mốc NAV cuối kỳ.",
+    "Tổng P&L trong kỳ": "Lãi/lỗ đã thực hiện + thay đổi lãi/lỗ chưa thực hiện giữa đầu và cuối kỳ.",
+    "Tỷ lệ thắng": "Số giao dịch đã đóng có lãi / tổng số giao dịch đã đóng.",
+    "Hệ số lợi nhuận": "Tổng lãi / tổng lỗ của các giao dịch đã đóng.",
+    "Tỷ lệ lãi/lỗ": "Lãi bình quân / lỗ bình quân của các giao dịch đã đóng.",
+    "Kỳ vọng mỗi giao dịch": "Lãi/lỗ trung bình kỳ vọng cho một giao dịch đã đóng.",
+}
+
+
 def _metric_card(column, label: str, metric: object, kind: str) -> None:
     value, status, reason = _metric_parts(metric)
     shown = _format_metric(value, kind) if status == "AVAILABLE" else "—"
     with column:
-        st.metric(label, shown, help="Giá trị được cập nhật theo dữ liệu danh mục.")
+        st.metric(label, shown, help=_METRIC_HELP.get(label, "Tính từ các mốc NAV và lệnh khớp trong khoảng ngày đã chọn."))
         if status != "AVAILABLE":
             st.caption("Tính năng tạm thời chưa khả dụng." if status == "BLOCKED" else "Chưa có dữ liệu.")
 
