@@ -12,6 +12,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from trading_simulator.app.frontend_common import (
+    waiting_guard,
     explain,
     ApiResponse,
     BackendClient,
@@ -301,16 +302,16 @@ def _render_historical_market(client: BackendClient) -> None:
     with st.container(key="card_mw_controls"):
         bar, switch_col = st.columns([8.25, 1.9], vertical_alignment="center")
         with bar:
-            st.fragment(_historical_controls, run_every=1.0 if running else None)(client)
+            st.fragment(waiting_guard("Điều khiển đồng hồ")(_historical_controls), run_every=1.0 if running else None)(client)
         with switch_col:
             _render_source_controls(client, historical=True, session_data=session_data)
-    st.fragment(_historical_live, run_every=3.0 if running else None)(client)
+    st.fragment(waiting_guard("Chỉ số và bảng giá")(_historical_live), run_every=3.0 if running else None)(client)
     st.write("")
     below = st.tabs(["Sổ lệnh & tài khoản", "Xếp hạng & phân tích thị trường", "Quy tắc sàn", "Tổng hợp cuối ngày"])
-    with below[0]:
+    with below[0], waiting_guard("Sổ lệnh & tài khoản"):
         _render_orders()
     with below[1]:
-        with st.container(key="card_mw_ranking"):
+        with st.container(key="card_mw_ranking"), waiting_guard("Xếp hạng thị trường"):
             section_title("Xếp hạng & phân tích thị trường VN30", "analytics")
             render_market_ranking(client)
     selected = st.session_state.get("stock_dialog_symbol") or "ACB"
@@ -319,11 +320,11 @@ def _render_historical_market(client: BackendClient) -> None:
     except (KeyError, TypeError, ValueError):
         day = None
     with below[2]:
-        with st.container(key="card_mw_rules"):
+        with st.container(key="card_mw_rules"), waiting_guard("Quy tắc sàn"):
             section_title("Quy tắc sàn và điều kiện giao dịch", "shield")
             render_exchange_rules(client, key="historical_rules", symbol=selected, on_date=day)
     with below[3]:
-        with st.container(key="card_mw_summary"):
+        with st.container(key="card_mw_summary"), waiting_guard("Tổng hợp cuối ngày"):
             section_title("Tổng hợp cuối ngày", "analytics")
             symbol = st.text_input("Mã", value=selected, key="historical_summary_symbol").strip().upper()
             if day is not None and symbol:

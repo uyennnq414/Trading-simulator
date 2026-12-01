@@ -9,6 +9,7 @@ import streamlit as st
 from trading_simulator.app.pages.insights import render_portfolio_insights
 
 from trading_simulator.app.frontend_common import (
+    waiting_guard,
     explain,
     ApiResponse,
     BackendClient,
@@ -55,12 +56,14 @@ def render() -> None:
 
     with card("pf_current"):
         section_title("Số dư, NAV và vị thế hiện tại", "wallet")
-        _render_current_portfolio(client, session_id, account_id)
+        with waiting_guard("Số dư và vị thế"):
+            _render_current_portfolio(client, session_id, account_id)
 
     with card("pf_insights"):
         section_title("Phân tích & cảnh báo danh mục", "shield",
                       note="Tự cập nhật theo mốc đồng hồ mô phỏng; không phải khuyến nghị đầu tư.")
-        render_portfolio_insights(client, session_id, account_id)
+        with waiting_guard("Phân tích danh mục"):
+            render_portfolio_insights(client, session_id, account_id)
 
     default_start, default_end = simulation_day_window()
     with card("pf_nav"):

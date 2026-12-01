@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
@@ -9,9 +10,10 @@ from functools import lru_cache
 from html import escape
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+import logging
 import re
 import tomllib
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -40,6 +42,8 @@ class FrontendSettings(BaseSettings):
         default="http://127.0.0.1:8000",
         validation_alias="TRADING_SIMULATOR_API_URL",
     )
+    trading_simulator_api_timeout: float = Field(default=8.0, ge=0.01, le=600,
+                                                 validation_alias="TRADING_SIMULATOR_API_TIMEOUT")
     simulation_mode: bool = True
     market_data_source: str = "SSI"
 
@@ -63,6 +67,14 @@ class ApiResponse:
     message: str | None = None
 
 
+def _api_timeout() -> float:
+    """Thời hạn chờ mỗi yêu cầu tới FastAPI (giây): TRADING_SIMULATOR_API_TIMEOUT trong .env, mặc định 8."""
+    try:
+        return frontend_settings().trading_simulator_api_timeout
+    except ValueError:
+        return 8.0
+
+
 class BackendClient:
     """Small connection-reusing HTTP client for existing FastAPI routes only."""
 
@@ -80,7 +92,7 @@ class BackendClient:
         self.base_url = base_url.rstrip("/")
         self._client = httpx.Client(
             base_url=self.base_url,
-            timeout=httpx.Timeout(8.0, connect=3.0),
+            timeout=httpx.Timeout(_api_timeout(), connect=3.0),
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             headers={"Accept": "application/json"},
         )
@@ -618,8 +630,10 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     session_status = f" ({escape(status)})" if status else ""
     session_class = "chip-green" if status == "ACTIVE" else "chip-muted"
     avatar = escape((account_id[:1] or "S").upper()) if account_id else "S"
-    connection_title = "Đã kết nối máy chủ dữ liệu" if connected else "Mất kết nối máy chủ dữ liệu"
-    connection_text = "Đã kết nối" if connected else "Mất kết nối"
+    waiting = not connected and is_waiting(failure)
+    connection_title = ("Đã kết nối máy chủ dữ liệu" if connected else
+                        "Máy chủ đang bận, đang chờ dữ liệu" if waiting else "Mất kết nối máy chủ dữ liệu")
+    connection_text = "Đã kết nối" if connected else "Đang chờ dữ liệu" if waiting else "Mất kết nối"
     left_html = (
         "<div class='ts-topbar ts-topbar-split'><div class='ts-topbar-left'>"
         "<div class='ts-chip chip-outline' title='Đổi tài khoản trong “Thiết lập phiên mô phỏng” ở thanh bên'>"
@@ -646,7 +660,11 @@ def render_topbar(page_name: str, client: BackendClient) -> None:
     if st.session_state.pop("_about_dialog_open", False):
         about_dialog()
     st.session_state["frontend_backend_down"] = not connected
-    if not connected:
+    if waiting:
+        st.info("**Đang chờ dữ liệu từ máy chủ…** Máy chủ vẫn hoạt động nhưng đang bận xử lý (tua thời gian, nạp "
+                "phiên hoặc máy chậm). Số liệu sẽ tự cập nhật sau vài giây; đặt lệnh và điều khiển đồng hồ tạm khóa "
+                "trong lúc chờ.", icon=":material/hourglass_top:")
+    elif not connected:
         if failure is not None and failure.status_code is None:
             reason = ("Không kết nối được máy chủ dữ liệu (FastAPI). Kiểm tra cửa sổ chạy start.bat, hoặc chạy lại "
                       "start.bat; trang tự kết nối lại khi máy chủ hoạt động.")
@@ -843,11 +861,43 @@ def render_page_intro(title: str, description: str) -> None:
     )
 
 
+_TIMEOUT_MESSAGE = "Backend không phản hồi trong thời hạn chờ."
+
+
+def is_waiting(response: object) -> bool:
+    """Yêu cầu quá hạn: máy chủ vẫn chạy nhưng đang bận (đang tua, đang nạp phiên) — cần chờ, không phải mất kết nối."""
+    return isinstance(response, ApiResponse) and response.status_code is None and response.message == _TIMEOUT_MESSAGE
+
+
+def render_waiting(label: str = "Dữ liệu", detail: str | None = None) -> None:
+    st.info(f"**{label}: đang chờ dữ liệu từ máy chủ…** Máy chủ đang xử lý (ví dụ đang tua hoặc nạp phiên); "
+            "phần này tự cập nhật khi dữ liệu về, không cần thao tác gì.", icon=":material/hourglass_top:")
+    if detail:
+        with st.expander("Chi tiết kỹ thuật", expanded=False):
+            st.code(detail, language=None)
+
+
+@contextmanager
+def waiting_guard(label: str) -> Iterator[None]:
+    """Một khu vực lỗi/thiếu dữ liệu chỉ hiện "đang chờ" tại chỗ, không làm hỏng cả trang.
+
+    Dùng được cả dạng ``with waiting_guard(...)`` lẫn decorator (fragment). Không bắt lệnh rerun/stop của Streamlit
+    vì chúng không kế thừa Exception.
+    """
+    try:
+        yield
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Khu vực '%s' chưa hiển thị được", label)
+        render_waiting(label, f"{type(exc).__name__}: {str(exc)[:300]}")
+
+
 def render_api_response_error(response: ApiResponse, *, title: str = "Dữ liệu chưa khả dụng") -> None:
     detail = response.data.get("detail") if isinstance(response, ApiResponse) and isinstance(response.data, dict) else None
     reason = detail.get("reason") if isinstance(detail, dict) else None
     if reason == "SOURCE_MISMATCH":
         st.warning("Tài khoản này sử dụng nguồn dữ liệu khác với SSI hiện tại. Chọn tài khoản phù hợp để xem dữ liệu.")
+    elif is_waiting(response):
+        render_waiting(title)
     elif isinstance(response, ApiResponse) and response.status_code is None:
         st.warning("Không kết nối được máy chủ dữ liệu nên chưa tải được phần này. Số liệu không được hiển thị để tránh hiểu nhầm.")
     elif isinstance(response, ApiResponse) and response.status_code == 404:

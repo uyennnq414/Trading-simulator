@@ -1,5 +1,8 @@
 """Streamlit entry point for the API-only simulator frontend."""
 
+import logging
+import time
+
 import streamlit as st
 
 from trading_simulator.app.frontend_common import (
@@ -8,6 +11,7 @@ from trading_simulator.app.frontend_common import (
     attach_styles,
     render_sidebar,
     render_topbar,
+    render_waiting,
 )
 from trading_simulator.app.runtime_switch import start_auto_shutdown
 from trading_simulator.app.pages import (
@@ -52,8 +56,20 @@ try:
     render_sidebar(client, pages=page_groups["MÔ PHỎNG"])
     render_topbar(navigation.title, client)
     navigation.run()
-except Exception:
-    import logging
-
+    st.session_state["_page_wait_attempts"] = 0
+except Exception as exc:
     logging.getLogger(__name__).exception("Không thể hiển thị trang")
-    st.error("Không thể tải trang lúc này. Vui lòng thử lại sau.")
+    attempts = int(st.session_state.get("_page_wait_attempts", 0)) + 1
+    st.session_state["_page_wait_attempts"] = attempts
+    detail = f"{type(exc).__name__}: {str(exc)[:300]}"
+    if attempts <= 10:
+        render_waiting(f"Trang {navigation.title} (tự thử lại lần {attempts}/10)", detail)
+        time.sleep(2)
+        st.rerun()
+    st.warning("Máy chủ vẫn chưa trả đủ dữ liệu sau nhiều lần chờ. Kiểm tra cửa sổ start.bat còn chạy không, "
+               "rồi bấm nút dưới để tải lại.", icon=":material/hourglass_disabled:")
+    with st.expander("Chi tiết kỹ thuật", expanded=False):
+        st.code(detail, language=None)
+    if st.button("Tải lại trang", icon=":material/refresh:", key="page_wait_retry"):
+        st.session_state["_page_wait_attempts"] = 0
+        st.rerun()

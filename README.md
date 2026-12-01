@@ -59,7 +59,7 @@ Ghi chú:
 - **Phát / Dừng**, tốc độ x1/x5/x10; **Tua nhanh tới** 09:15, 11:30, 13:00, 14:30, 15:00 (xử lý lần lượt mọi dữ liệu và lệnh chờ trên đường đi nên có thể mất vài phút; trong lúc tua không đặt lệnh mới).
 - **Vào thẳng phiên** (trong Đổi ngày mô phỏng): 09:00 cả ngày, 09:15 khớp liên tục sáng, 13:00 khớp liên tục chiều; sẵn sàng sau vài giây.
 - **Đến T+2**: bật khi ngày đã chạy hết tới 15:00; tiến đồng hồ tới ngày thanh toán và tất toán các giao dịch đã khớp.
-- Góc trên phải: **Dữ liệu tới** (mốc dữ liệu mới nhất đang dùng) và trạng thái **Đã kết nối / Mất kết nối**.
+- Góc trên phải: **Dữ liệu tới** (mốc dữ liệu mới nhất đang dùng) và trạng thái **Đã kết nối / Đang chờ dữ liệu / Mất kết nối**.
 
 ## Dữ liệu demo
 
@@ -124,6 +124,7 @@ Chi tiết cơ chế khớp, giả định thanh khoản và công thức Analyt
 | PowerShell báo `install.bat is not recognized` | Gõ `.\install.bat` (thêm `.\`), hoặc bấm đúp file trong File Explorer |
 | `start.bat` báo cổng 8000/8501 đang được sử dụng | Chạy `stop.bat`. Nếu vẫn báo: `netstat -ano \| findstr ":8000 :8501"`, rồi `taskkill /PID <số ở cột cuối> /T /F` |
 | Giao diện báo **Mất kết nối dữ liệu** | Cửa sổ máy chủ đã tắt hoặc lỗi: chạy lại `start.bat`, bấm **Thử kết nối lại** |
+| Hiện **Đang chờ dữ liệu từ máy chủ…** | Máy chủ đang bận (tua, nạp phiên, máy chậm). Không cần làm gì: trang tự cập nhật và tự thử lại. Máy quá chậm thì đặt `TRADING_SIMULATOR_API_TIMEOUT=20` (giây, mặc định 8) trong `.env` rồi chạy lại `start.bat` |
 | Nút đặt lệnh bị khóa | Đọc lý do hiển thị cạnh nút (đồng hồ chưa phát, ngoài phiên, mã ngoài VN30, đang tua, sổ lệnh chưa cập nhật...) |
 | Không thấy ngày nào / thiếu biểu đồ 1 tháng | Chạy lại `install.bat` |
 | Không thấy file `.env` | Windows ẩn file bắt đầu bằng dấu chấm: bật View → Show → Hidden items (bản demo không cần sửa `.env`) |
